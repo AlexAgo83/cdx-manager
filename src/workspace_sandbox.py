@@ -219,8 +219,41 @@ def validate_ro_inputs(inputs, tree, *, source=None, protected_paths=()):
     return validated
 
 
+def gpu_passthrough() -> tuple[list[str], dict]:
+    """Expose only headless GPU device nodes and the WSL userspace bridge."""
+    dxg = Path("/dev/dxg")
+    env = {}
+    libraries = None
+    if dxg.exists():
+        devices = [dxg]
+        libraries = Path("/usr/lib/wsl/lib")
+        if libraries.is_symlink() or not libraries.is_dir():
+            raise RuntimeError("GPU passthrough requires /usr/lib/wsl/lib on WSL2")
+        env = {"LD_LIBRARY_PATH": str(libraries), "GALLIUM_DRIVER": "d3d12",
+               "MESA_D3D12_DEFAULT_ADAPTER_NAME": "NVIDIA"}
+    else:
+        devices = sorted(path for path in Path("/dev").glob("nvidia*")
+                         if re.fullmatch(r"nvidia(?:[0-9]+|ctl|-uvm|-uvm-tools)", path.name))
+        for path in sorted(Path("/dev/dri").glob("renderD*")):
+            if not re.fullmatch(r"renderD[0-9]+", path.name):
+                continue
+            vendor = Path("/sys/class/drm") / path.name / "device/vendor"
+            if vendor.is_file() and vendor.read_text().strip().lower() == "0x10de":
+                devices.append(path)
+        if not devices:
+            raise RuntimeError("GPU passthrough requires /dev/dxg, NVIDIA devices or NVIDIA DRM render nodes")
+    args = []
+    for path in devices:
+        if path.is_symlink() or not stat.S_ISCHR(path.lstat().st_mode):
+            raise RuntimeError("GPU passthrough requires a non-symlink character device: " + str(path))
+        args += ["--dev-bind", str(path), str(path)]
+    if libraries:
+        args += ["--ro-bind", str(libraries), str(libraries)]
+    return args, env
+
+
 def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: bool = True,
-                    source: dict | None = None, auth_home: str = "", provider: str = "", observation_home: str = "", ollama_relay: str = "", claude_token_stdin: bool = False, conversation_home: str = "", settings_paths: tuple[str, ...] = (), ro_inputs: dict | None = None, protected_paths: tuple[str, ...] = ()) -> tuple[list[str], dict]:
+                    gpu: bool = False, source: dict | None = None, auth_home: str = "", provider: str = "", observation_home: str = "", ollama_relay: str = "", claude_token_stdin: bool = False, conversation_home: str = "", settings_paths: tuple[str, ...] = (), ro_inputs: dict | None = None, protected_paths: tuple[str, ...] = ()) -> tuple[list[str], dict]:
     source = os.environ if source is None else source
     inputs = validate_ro_inputs(ro_inputs or {}, tree, source=source,
                                 protected_paths=(*protected_paths, *filter(None, (auth_home, observation_home, conversation_home))))
@@ -266,6 +299,10 @@ def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: 
                  "/etc/fonts", "/etc/passwd", "/etc/group", "/etc/alternatives"):
         if Path(path).exists() and not (online and path == "/etc/resolv.conf"):
             args += ["--ro-bind", path, path]
+    if gpu:
+        gpu_args, gpu_env = gpu_passthrough()
+        args += gpu_args
+        env.update(gpu_env)
     # Fail closed for a provider installed outside the explicitly permitted toolchains.
     resolved = Path(binary).resolve()
     if not any(resolved.is_relative_to(p.resolve()) for p in paths if p.exists()):

@@ -101,6 +101,8 @@ def fixture_loads(value, *extra, **kwargs):
             sandbox = sandbox.replace('socket.getaddrinfo("api.anthropic.com", 443, type=socket.SOCK_STREAM)',
                                       '[(2, 1, 6, "", ("203.0.113.1", 443))]')
             sandbox = sandbox.replace('return env', "env.update({key: value for key, value in source.items() if key.startswith('FAKE_')}); return env")
+            if os.environ.get('FAKE_GPU'):
+                sandbox += "\ndef gpu_passthrough():\n    return ['--dev-bind', '/dev/dxg', '/dev/dxg'], {'MESA_D3D12_DEFAULT_ADAPTER_NAME': 'NVIDIA'}\n"
             result = 'SANDBOX_SOURCE = ' + repr(sandbox) + '\n' + rest
     return result
 json.loads = fixture_loads
@@ -167,6 +169,10 @@ sys.exit(7 if os.environ.get('FAKE_MODE') == 'failure' else 0)
         'nft': "import sys; sys.stdin.read()",
         'bwrap': """import os, sys
 args = sys.argv[1:]
+if os.environ.get('FAKE_GPU'):
+    mount = args.index('/dev/dxg')
+    assert args[mount - 1:mount + 2] == ['--dev-bind', '/dev/dxg', '/dev/dxg']
+    assert os.environ['MESA_D3D12_DEFAULT_ADAPTER_NAME'] == 'NVIDIA'
 if 'EXAMPLE_ROOT' in os.environ:
     mount = args.index('/opt/inputs/example_root')
     assert args[mount - 2] == '--ro-bind'
@@ -374,13 +380,15 @@ class RemoteCommandTests(CliTestBase):
     def test_isolated_remote_cli_run(self):
         service, session, _ = self.setup_session()
         self.monkeypatch.setenv('FAKE_ISOLATE', '1')
+        self.monkeypatch.setenv('FAKE_GPU', '1')
         original = pathlib.Path(session['authHome'], 'auth.json').read_bytes()
         inputs = self.make_temp_dir()
         output = self.make_io()
-        assert main(['run', 'work', '--remote', 'worker', '--isolate-workspace', '--permission', 'full', '--cwd', str(self.directory),
+        assert main(['run', 'work', '--remote', 'worker', '--isolate-workspace', '--gpu', '--permission', 'full', '--cwd', str(self.directory),
                      '--ro-input', 'EXAMPLE_ROOT=' + inputs, '--prompt', 'Work', '--json'], self.make_run_ctx(output, service)) == 0
         assert RunRegistry(service['base_dir']).get(json.loads(output['stdout'].getvalue())['run_id'])['status'] == 'succeeded'
         stored = RunRegistry(service['base_dir']).get(json.loads(output['stdout'].getvalue())['run_id'])
+        assert stored['launch']['gpu'] is True
         assert stored['launch']['ro_inputs'] == {'EXAMPLE_ROOT': inputs}
         assert pathlib.Path(session['authHome'], 'auth.json').read_bytes() == original
         assert not list(self.worker_root.glob('run-*'))

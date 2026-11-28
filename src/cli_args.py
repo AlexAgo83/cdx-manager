@@ -50,7 +50,7 @@ CAN_RESUME_USAGE = "Usage: cdx can-resume <name> [--conversation <id>] [--json]"
 SESSIONS_USAGE = "Usage: cdx sessions [--all] --json"
 SELECT_USAGE = "Usage: cdx select --provider PROVIDER [--min-reasoning-effort minimal|low|medium|high|xhigh] [--min-power minimal|low|medium|high|xhigh] [--require-ready] [--refresh] --json"
 NEXT_USAGE = "Usage: cdx next [--json] [--refresh]"
-RUN_USAGE = "Usage: cdx run [session] [--remote SSH_TARGET] [--remote-prefix COMMAND] (--cwd|--dir) PATH [--project PATH] (--prompt-file PATH|--prompt TEXT|--prompt-file -) [--provider PROVIDER] [--model MODEL] [--kind assistant|code-review|retro] [--reasoning-effort minimal|low|medium|high|xhigh] [--power minimal|low|medium|high|xhigh] [--permission review|default|auto|full|workspace-write|read-only|danger-full-access] [--network-access] [--isolate-workspace] [--ro-input NAME=PATH] [--timeout-seconds N] [--budget USD] [--extra-args 'ARGS'] [--label TEXT] [--max-parallel N] [--continue-run RUN_ID] [--detach] [--failover] [--refresh] --json"
+RUN_USAGE = "Usage: cdx run [session] [--remote SSH_TARGET] [--remote-prefix COMMAND] (--cwd|--dir) PATH [--project PATH] (--prompt-file PATH|--prompt TEXT|--prompt-file -) [--provider PROVIDER] [--model MODEL] [--kind assistant|code-review|retro] [--reasoning-effort minimal|low|medium|high|xhigh] [--power minimal|low|medium|high|xhigh] [--permission review|default|auto|full|workspace-write|read-only|danger-full-access] [--network-access] [--isolate-workspace] [--gpu] [--ro-input NAME=PATH] [--timeout-seconds N] [--budget USD] [--extra-args 'ARGS'] [--label TEXT] [--max-parallel N] [--continue-run RUN_ID] [--detach] [--failover] [--refresh] --json"
 RUN_USAGE += "\nRemote Ollama generates text only; it is not an autonomous coding agent and does not edit the repository. Requires an installed worker model; no authentication."
 RUN_JSON_REQUIRED = "cdx run: --json is required."
 RUN_TARGET_REQUIRED = "cdx run: specify a session name or --provider PROVIDER."
@@ -504,7 +504,7 @@ def cdx_schema():
     # No `schema_version` here: the JSON envelope already carries it, and two
     # keys of that name in one payload would be one too many.
     return {
-        "capabilities": {"workspace_isolation": 1, "workspace_network": 1, "ro_inputs": 1},
+        "capabilities": {"workspace_isolation": 1, "workspace_network": 1, "workspace_gpu": 1, "ro_inputs": 1},
         "outputs": {
             "sessions": {
                 "processes": {
@@ -734,6 +734,7 @@ def _parse_run_args(args):
         "--detach": {"key": "detach", "type": "bool", "default": False},
         "--network-access": {"key": "network_access", "type": "bool", "default": False},
         "--isolate-workspace": {"key": "isolate_workspace", "type": "bool", "default": False},
+        "--gpu": {"key": "gpu", "type": "bool", "default": False},
         "--ro-input": {"key": "ro_inputs", "type": "str", "default": None, "repeat": True},
         "--failover": {"key": "failover", "type": "bool", "default": False},
         "--refresh": {"key": "refresh", "type": "bool", "default": False},
@@ -792,6 +793,9 @@ def _parse_run_args(args):
     if ro_inputs and not (parsed["isolate_workspace"] or parsed["continue_run"]):
         raise CdxArgumentError("--ro-input requires --isolate-workspace.",
                                code=ARG_CODE_INVALID_VALUE, arguments=["--ro-input", "--isolate-workspace"])
+    if parsed["gpu"] and not (parsed["isolate_workspace"] or parsed["continue_run"]):
+        raise CdxArgumentError("--gpu requires --isolate-workspace.",
+                               code=ARG_CODE_INVALID_VALUE, arguments=["--gpu", "--isolate-workspace"])
     effort = _parse_run_effort(parsed["reasoning_effort"], parsed["power"])
     extra = _normalize_launch_settings({"extra_args": parsed["extra_args"]}).get("extra_args")
     return {
@@ -813,6 +817,7 @@ def _parse_run_args(args):
         "detach": parsed["detach"],
         "network_access": parsed["network_access"],
         "isolate_workspace": parsed["isolate_workspace"],
+        "gpu": parsed["gpu"],
         "ro_inputs": ro_inputs,
         "failover": parsed["failover"],
         "label": parsed["label"],

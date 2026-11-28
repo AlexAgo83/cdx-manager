@@ -428,3 +428,49 @@ The empty-refresh-token behavior was measured with Codex CLI 0.166.0. Real-host
 acceptance should verify that the installed matching CLI does not attempt a
 refresh with the temporary home, that the controller token chain stays unchanged
 for a fresh credential, and that cleanup works after disconnect and SIGTERM.
+
+### Optional GPU passthrough for headless WebGL
+
+GPU passthrough is off by default. Opt in for an isolated run with:
+
+```sh
+cdx run work --isolate-workspace --gpu --network-access --cwd /srv/project --prompt 'Run the WebGL checks' --json
+```
+
+`--gpu` requires `--isolate-workspace`. It also works on Linux SSH workers,
+including WSL2 workers, and survives detached launches. Continuations inherit the
+parent's GPU setting and cannot enable GPU access on a parent that had it disabled.
+There is no automatic retry without isolation when GPU setup fails.
+
+On WSL2, the only added device is `/dev/dxg`. The runtime binds
+`/usr/lib/wsl/lib` read-only and sets `LD_LIBRARY_PATH=/usr/lib/wsl/lib`,
+`GALLIUM_DRIVER=d3d12` and `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`. This selects
+NVIDIA when an integrated adapter is also available. Install a compatible Mesa
+D3D12 driver and the Windows NVIDIA WSL driver on the execution host first.
+No Windows drive, display socket, host home or additional device directory is mounted.
+
+On native Linux, the added device allowlist contains `/dev/nvidia[0-9]+`,
+`/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, and DRM
+`/dev/dri/renderD[0-9]+` nodes whose sysfs PCI vendor is NVIDIA (`0x10de`).
+Only existing character devices are bound, individually; symlinks are refused.
+The host's installed NVIDIA userspace drivers must be available in the existing
+read-only system toolchain mounts. Display card nodes, `/sys` and entire `/dev`
+subdirectories are never added. GPU access exposes the host GPU driver interface;
+all existing filesystem, PID, capability and pasta network restrictions remain.
+Without `--gpu`, sandbox arguments and the sanitized environment are unchanged.
+
+From a source checkout on the execution host, probe the actual renderer without
+provider credentials or network access:
+
+```sh
+PYTHONPATH=. python3 scripts/probe_webgl.py --cwd /srv/project --gpu --chromium chromium
+```
+
+The probe runs headless Chromium inside the same read-only bubblewrap sandbox,
+prints the unmasked WebGL renderer when available, and fails if WebGL is unavailable
+or Chromium cannot launch. Omit `--gpu` to compare the default boundary. An absolute
+Chromium executable under an existing toolchain mount is also accepted. The probe
+requires an installed Chromium; it does not download a browser. Chromium's inner
+sandbox is disabled because the outer bubblewrap sandbox owns confinement, as for
+isolated provider launches. Software rasterization is disabled for this probe.
+Verify that the printed renderer names NVIDIA, and D3D12 on WSL2, on the target host.

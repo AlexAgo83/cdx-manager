@@ -823,8 +823,9 @@ class RunsCommandTests(CliTestBase):
                     native_id = "12345678-1234-1234-1234-123456789abc"
                     original = workspace_sandbox.sandbox_command
 
-                    def confine(command, tree, boundaries=boundaries, commands=commands, original=original, **kwargs):
+                    def confine(command, tree, boundaries=boundaries, commands=commands, original=original, expected_gpu=network, **kwargs):
                         boundaries.append((str(tree), kwargs["network"], kwargs["writable"], kwargs["conversation_home"]))
+                        self.assertEqual(kwargs.get("gpu", False), expected_gpu)
                         commands.append(command)
                         return original(command, tree, **kwargs)
 
@@ -859,6 +860,7 @@ class RunsCommandTests(CliTestBase):
                         return _HeadlessChild(0)
 
                     with mock.patch.object(workspace_sandbox, "sandbox_command", confine), \
+                            mock.patch.object(workspace_sandbox, "gpu_passthrough", return_value=([], {})), \
                             mock.patch.object(workspace_sandbox.shutil, "which", side_effect=lambda name, path=None: "/usr/bin/" + name), \
                             mock.patch.object(workspace_sandbox, "CACHE", pathlib.Path(self.make_temp_dir())), \
                             mock.patch("src.remote_run.remote_auth_lock"), \
@@ -869,7 +871,7 @@ class RunsCommandTests(CliTestBase):
                         for count in range(3):
                             output = self.make_io()
                             extra = (["work", "--isolate-workspace", "--ro-input", "EXAMPLE_ROOT=" + input_path, "--permission", permission,
-                                      *(["--network-access"] if network else [])] if parent is None
+                                      *(["--network-access", "--gpu"] if network else [])] if parent is None
                                      else ["--continue-run", parent["run_id"], *(["--isolate-workspace"] if count == 1 else [])])
                             if parent and provider == "claude":
                                 extra += ["--extra-args", shlex.join(["--settings", str(settings_path)])]
@@ -901,6 +903,7 @@ class RunsCommandTests(CliTestBase):
                     child = _parse_run_args(_detached_child_argv(parsed, "/prompt.txt", "work", directory)[1:])
                     self.assertTrue(child["isolate_workspace"])
                     self.assertEqual(child["network_access"], network)
+                    self.assertEqual(child["gpu"], network)
                     self.assertEqual(child["permission"], permission)
                     self.assertEqual(child["continue_run"], parent["run_id"])
                     self.assertEqual(child["ro_inputs"], {"EXAMPLE_ROOT": input_path})
@@ -920,7 +923,7 @@ class RunsCommandTests(CliTestBase):
         from src.commands.runs import _continue_run_session
 
         for condition in ("workspace", "replaced", "storage", "legacy", "workspace-alias", "storage-alias",
-                          "cwd", "network", "permission", "expired"):
+                          "cwd", "network", "gpu", "permission", "expired"):
             with self.subTest(condition=condition):
                 directory, service, _session, transcript = self._continuation_parent()
                 workspace = pathlib.Path(self.make_temp_dir()).resolve() / "checkout"
@@ -954,7 +957,8 @@ class RunsCommandTests(CliTestBase):
                     (home / "sessions" / transcript.name).unlink()
                 else:
                     parsed.update({"cwd": directory} if condition == "cwd" else
-                                  {"network_access": True} if condition == "network" else {"permission": "full"})
+                                  {"network_access": True} if condition == "network" else
+                                  {"gpu": True} if condition == "gpu" else {"permission": "full"})
                 with mock.patch("src.commands.runs._run_registry") as registry:
                     registry.return_value.get.return_value = parent
                     with self.assertRaises(CdxError) as raised:

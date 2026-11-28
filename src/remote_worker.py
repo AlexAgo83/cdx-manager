@@ -82,7 +82,7 @@ def isolation_probe_command(payload, home, env):
         ['agy' if provider == 'antigravity' else provider, '--version'], pathlib.Path(payload['cwd']), network=payload['network'],
         writable=payload['writable'], source=env, auth_home=str(home), provider=provider,
         observation_home=str(home) if provider in ('claude', 'antigravity') else str(home / 'sessions'),
-        claude_token_stdin=provider == 'claude', ro_inputs=payload.get('ro_inputs'))
+        claude_token_stdin=provider == 'claude', gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
 
 
 def probe(root, payload):
@@ -181,7 +181,7 @@ def main():
             command, env = namespace['sandbox_command'](
                 ['agy', *payload['args']], pathlib.Path(payload['cwd']), network=False,
                 writable=payload['writable'], source=dict(os.environ), provider='antigravity',
-                observation_home=attempt_home, ro_inputs=payload.get('ro_inputs'))
+                observation_home=attempt_home, gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
         elif claude:
             claude_home = home / 'claude-home'
             claude_home.mkdir(mode=0o700)
@@ -192,7 +192,7 @@ def main():
             command, env = namespace['sandbox_command'](
                 ['claude', *payload['args']], pathlib.Path(payload['cwd']), network=payload['network'],
                 writable=payload['writable'], source=dict(os.environ), provider='claude',
-                observation_home=str(claude_home), claude_token_stdin=True, ro_inputs=payload.get('ro_inputs'))
+                observation_home=str(claude_home), claude_token_stdin=True, gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
         else:
             (home / 'auth.json').write_text(json.dumps(auth))
             os.chmod(home / 'auth.json', 0o600)
@@ -215,7 +215,7 @@ def main():
                 command, env = namespace['sandbox_command'](
                     ['codex', *args], pathlib.Path(payload['cwd']), network=payload['network'],
                     writable=payload['writable'], source=env, auth_home=str(home), provider='codex',
-                    observation_home=str(home / 'sessions'), ro_inputs=payload.get('ro_inputs'))
+                    observation_home=str(home / 'sessions'), gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
         started_at = datetime.now(timezone.utc).isoformat()
         child = subprocess.Popen(command, cwd=payload['cwd'], env=env,
                                  stdin=subprocess.PIPE if claude else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
