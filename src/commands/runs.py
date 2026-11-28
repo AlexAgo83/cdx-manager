@@ -232,7 +232,7 @@ def _detached_child_argv(parsed, prompt_path, session_name, cwd):
         argv += ["--timeout-seconds", str(parsed["timeout_seconds"])]
     # The child is the supervisor: it watches the run like any blocking one, so
     # it applies the failover rule and records each move in the registry.
-    for key in ("network_access", "isolate_workspace", "failover"):
+    for key in ("network_access", "isolate_workspace", "gpu", "failover"):
         if parsed.get(key):
             argv.append("--" + key.replace("_", "-"))
     for name, path in (parsed.get("ro_inputs") or {}).items():
@@ -712,6 +712,7 @@ def _continue_run_session(parsed, ctx, run_id=None):
                            code="continue_run_workspace_gone")
         if ((parsed.get("cwd") and os.path.realpath(parsed["cwd"]) != workspace)
                 or (parsed.get("network_access") and not parent_launch.get("network_access", False))
+                or (parsed.get("gpu") and not parent_launch.get("gpu", False))
                 or (parsed.get("permission") and parsed["permission"] != parent_launch.get("permission"))):
             raise CdxError("--continue-run requires the parent's isolated workspace boundary.",
                            code="continue_run_settings_mismatch")
@@ -720,9 +721,9 @@ def _continue_run_session(parsed, ctx, run_id=None):
             raise CdxError("--continue-run requires the parent's read-only inputs.", code="continue_run_settings_mismatch")
         parsed["ro_inputs"] = inputs
         parsed.update(cwd=workspace, isolate_workspace=True,
-                      network_access=parent_launch.get("network_access", False), permission=parent_launch.get("permission"))
+                      network_access=parent_launch.get("network_access", False), gpu=parent_launch.get("gpu", False), permission=parent_launch.get("permission"))
         session = _run_session(session, {key: parent_launch.get(key) for key in
-                               ("isolate_workspace", "network_access", "permission", "isolated_conversation_home", "isolated_workspace_identity", "ro_inputs")}, None)
+                               ("isolate_workspace", "network_access", "gpu", "permission", "isolated_conversation_home", "isolated_workspace_identity", "ro_inputs")}, None)
     conversation = previous.get("conversation_id")
     resumed = with_requested_conversation(session, conversation)
     if not resumed:
@@ -737,7 +738,7 @@ def _continue_run_session(parsed, ctx, run_id=None):
             or (parsed.get("reasoning_effort") and parsed["reasoning_effort"] != effort)):
         raise CdxError("--continue-run requires the previous run's model and reasoning effort.",
                        code="continue_run_settings_mismatch")
-    if parsed.get("failover") or (parsed.get("isolate_workspace") and not isolated):
+    if parsed.get("failover") or ((parsed.get("isolate_workspace") or parsed.get("gpu")) and not isolated):
         raise CdxError("--continue-run cannot be combined with --failover or --isolate-workspace.",
                        code="continue_run_settings_mismatch")
     if provider == "claude":
@@ -836,6 +837,7 @@ def handle_run(rest, ctx):
             remote_version = preflight(
                 parsed["remote"], {**os.environ, **(ctx.get("env") or {})},
                 **({"ro_inputs": parsed["ro_inputs"]} if parsed.get("ro_inputs") else {}),
+                **({"gpu": True} if parsed.get("gpu") else {}),
                 remote_prefix=parsed.get("remote_prefix"), isolate_workspace=parsed.get("isolate_workspace", False),
                 cwd=parsed["cwd"], network=parsed.get("network_access", False), writable=parsed.get("permission") != "review",
                 **({"provider": "ollama", "model": parsed.get("model") or (session.get("launch") or {}).get("model")}
@@ -854,6 +856,8 @@ def handle_run(rest, ctx):
         prompt = read_run_prompt(parsed, stdin=ctx.get("prompt_stdin"))
         _consume_detached_prompt_file(parsed, detached_run_id)
         launch_updates = {key: parsed.get(key, False) for key in ("network_access", "isolate_workspace")}
+        if parsed.get("gpu"):
+            launch_updates["gpu"] = True
         if parsed.get("ro_inputs"):
             launch_updates["ro_inputs"] = parsed["ro_inputs"]
         if parsed.get("model"):

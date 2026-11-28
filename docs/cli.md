@@ -348,6 +348,12 @@ Known headless and completed interactive token usage is persisted in launch hist
 
 For Claude continuations, profile and per-run `--extra-args` may include `--settings VALUE` or `--settings=VALUE` only when VALUE is an inline JSON object or a readable UTF-8 JSON file containing only the top-level key `permissions` (an empty object is also accepted). For example, `--extra-args '--settings /path/to/permissions.json'` retains an explicit tool allowlist. Validated content is copied atomically to an owner-only settings file (mode 0600) in private run state beside the run artifacts. Claude receives this path, so subsequent source file changes cannot alter the launch and large permissions lists do not expand the launch arguments. The copy is retained with the run state and removed with that state; isolated continuations mount only this settings file read-only. All other keys, including `model`, `effortLevel`, `env`, `hooks`, `apiKeyHelper`, and fallback settings, are refused with `continue_run_settings_mismatch` and the refused key names. Unreadable files, invalid JSON, and non-object values return the same error code. Other model, effort, agent, and conversation overrides remain refused.
 
+`--gpu` opts an isolated run into host NVIDIA GPU access for headless WebGL.
+It defaults to off and requires `--isolate-workspace`. Local, remote and detached
+runs carry the option, and continuations inherit it without allowing an upgrade
+from a GPU-disabled parent. See [GPU setup and the WebGL probe](operations.md#optional-gpu-passthrough-for-headless-webgl)
+for the exact device allowlist and WSL2 D3D12 configuration.
+
 Use repeatable `--ro-input NAME=PATH` with `--isolate-workspace` to expose additional directories read-only:
 
 ```bash

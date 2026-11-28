@@ -1308,6 +1308,7 @@ def _run_headless_provider_attempt(session, cwd=None, env_override=None, initial
             argv, child_env = sandbox_command(
                 [spec["command"], *spec["args"]], Path(cwd),
                 network=launch.get("network_access", False),
+                **({"gpu": True} if launch.get("gpu") else {}),
                 writable=launch.get("permission") != "review",
                 source=spec["options"]["env"], auth_home=observation_home or _get_auth_home(session),
                 provider=session.get("provider"),

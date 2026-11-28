@@ -110,8 +110,10 @@ def ssh_command(target, mode, remote_prefix=None):
             '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=1', target, command]
 
 
-def preflight(target, env=None, *, remote_prefix=None, isolate_workspace=False, cwd=None, network=False, writable=True, provider="codex", model=None, ro_inputs=None):
+def preflight(target, env=None, *, remote_prefix=None, isolate_workspace=False, cwd=None, network=False, writable=True, provider="codex", model=None, ro_inputs=None, gpu=False):
     payload = {'isolate_workspace': isolate_workspace, 'cwd': cwd, 'network': network, 'writable': writable}
+    if gpu:
+        payload['gpu'] = True
     if ro_inputs:
         payload['ro_inputs'] = ro_inputs
     if provider in ('ollama', 'claude', 'antigravity'):
@@ -213,6 +215,8 @@ def run_remote(session, target, version, cwd=None, env_override=None, initial_pr
             rotating = json.loads((pathlib.Path(home) / 'auth.json').read_text())['tokens'].get('refresh_token')
             if rotating and rotating in json.dumps(payload):
                 raise CdxError('Refusing to send a refresh token to a worker.')
+    if (session.get('launch') or {}).get('gpu'):
+        payload['gpu'] = True
     if (session.get('launch') or {}).get('ro_inputs'):
         payload['ro_inputs'] = session['launch']['ro_inputs']
     paths = _headless_artifact_paths(session, run_id, attempt)
