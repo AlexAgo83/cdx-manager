@@ -1141,6 +1141,10 @@
     "v0.27.22": {
       "github_tarball_sha256": "59597c0a13ac7fbc9751ac9c520b2bf9289dfedf41908de577eda407b11acb27",
       "github_zip_sha256": "eca5bb0c035802d9e3bb987cdcff435d7fc0afae1e839dd64360371d28caa735"
+    },
+    "v0.27.23": {
+      "github_tarball_sha256": "34829eaf6b33a35aa581b708ee621da39aa0fee164a9766ffe7dae412b5f32f6",
+      "github_zip_sha256": "45317d3b6059123467a0523d8c41624802e956264f351074f073a49ed5c32b0f"
     }
   }
 }
