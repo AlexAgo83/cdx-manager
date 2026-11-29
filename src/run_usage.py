@@ -276,6 +276,8 @@ DEFAULT_TOKEN_PRICES = {
     "claude-haiku-4-5": {"input": 1.0, "output": 5.0},
     "claude-haiku-4-5-20251001": {"input": 1.0, "output": 5.0},
     # OpenAI
+    "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4},
+    "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
     "gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
     "gpt-6-sol": {"input": 2.0, "output": 10.0},
     "gpt-6-luna": {"input": 0.1, "output": 0.5},
