@@ -193,6 +193,8 @@ class CostEstimateTests(unittest.TestCase):
     def test_current_codex_and_claude_models_are_priced(self):
         table = DEFAULT_TOKEN_PRICES
         expected = {
+            "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4},
+            "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
             "gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
             "gpt-6-sol": {"input": 2.0, "output": 10.0},
             "gpt-6-luna": {"input": 0.1, "output": 0.5},
