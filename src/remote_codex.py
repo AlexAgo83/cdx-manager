@@ -149,13 +149,15 @@ class Client:
                     break
         return (best, True) if best else (unresumed, False)
 
-    def send(self, text, cwd):
+    def send(self, text, cwd, sender=None):
         subscribed = True
         if not self.thread_id:
             self.thread_id, subscribed = self.tui_thread(cwd)
         if not self.thread_id:
             raise NoThreadYet("the TUI has no thread loaded yet (still on a startup screen?)")
-        self.log.append("queued", source="remote", prompt=text)
+        self.log.append("queued", source="remote", prompt=text, **{"from": sender})
+        if sender:
+            text = f"[{sender}] {text}"
         self.call("turn/start", {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]})
         if not subscribed:
             self.log.append("working", source="remote")
@@ -216,7 +218,7 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
                 try:
                     client = client or Client(port, token, log)
                     if current["op"] == "send":
-                        client.send(current["text"], cwd)
+                        client.send(current["text"], cwd, sender=current.get("from"))
                     else:
                         client.interrupt()
                     pending.pop(0)

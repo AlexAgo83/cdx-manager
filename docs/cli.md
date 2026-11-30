@@ -34,7 +34,7 @@
 | `cdx history backfill-models [--dry-run \| --apply] [--json]` | Recover missing historical usage models from evidence tied to each run; defaults to a read-only preview |
 | `cdx last [--json]` | Launch the most recent existing session from launch history |
 | `cdx resume <name> [--conversation <id>] [--json]` | Resume the provider-native conversation for a session using the named command form; `--conversation` reopens that exact conversation and refuses with `conversation_not_found` if the profile has no such transcript |
-| `cdx send <name> [--pid PID] <text>\|-\|--stdin\|--interrupt\|--status [--json]` | Deliver a message to a live session launched with remote control on; `-` or `--stdin` reads the message from stdin so it never appears in the process list; with several launches of one session it reaches the most recent live one, or the launch whose launcher (or Codex TUI) pid is `--pid` |
+| `cdx send <name> [--pid PID] ([--from LABEL] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
 | `cdx can-resume <name> [--conversation <id>] [--json]` | Check whether a session supports native resume without launching the provider; `--conversation` checks that exact conversation and reports `resumable: false` with `conversation_not_found` instead of falling back to the most recent one |
 | `cdx sessions [--all] --json` | Interactive sessions launched through cdx that are still running (`session`, `provider`, `pid`, `cwd`, `started_at`, `conversation_id`, `profile_dir`, `transcripts_dir`, `processes`); `--all` adds idle enabled accounts so any account's directories can be resolved |
 | `cdx context show\|path\|init\|edit\|clear\|set\|append [text...] [--json]` | Manage the shared Markdown context for the current workspace |
@@ -857,6 +857,15 @@ tasks, permission prompts, slash commands and `/remote-control` keep working. cd
 follows the session transcript to log `working`, `assistant` and `done` for each
 channel turn; keyboard turns are not logged. `cdx send --interrupt` sends Escape to
 the TUI's tmux pane.
+
+Use `cdx send work --from "web chat" "Please review this"` to show the sender as
+`[web chat]` at the start of the message in Claude and Codex. The option also
+works with `-`, `--stdin`, `--pid`, and `--json`. Sender labels are caller-supplied,
+stripped of control characters and line breaks, and capped at 64 characters.
+In Claude, the channel is still named `cdx` and carries the label in its `from`
+attribute. The remote prompt log stores the label in a separate `from` field.
+A missing or empty label is treated as an ordinary message from the user's
+remote chat.
 
 Claude Code shows a development-channel warning at every such launch (channels
 outside Anthropic's allowlist always ask). In tmux, cdx accepts it, the default

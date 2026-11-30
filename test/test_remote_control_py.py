@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -13,7 +14,7 @@ import threading
 import time
 import unittest
 
-from src import remote_antigravity, remote_claude, remote_codex, remote_control, ws_client
+from src import claude_channel, remote_antigravity, remote_claude, remote_codex, remote_control, ws_client
 from src.errors import CdxError
 
 FAKE_TUI = textwrap.dedent("""
@@ -138,7 +139,6 @@ class EndpointTests(unittest.TestCase):
                 self.assertNotIn(endpoint.secret, handle.read())
 
     def test_send_reads_the_message_from_stdin(self):
-        import io
         out = []
         with remote_control.Endpoint(self.base_dir, "work") as endpoint:
             for flag in ("-", "--stdin"):
@@ -153,6 +153,26 @@ class EndpointTests(unittest.TestCase):
             remote_control.handle_send(["work", "hello", "there"], {"service": {"base_dir": self.base_dir}, "out": out.append})
             self.assertEqual(endpoint.requests.get(timeout=2), {"op": "send", "text": "hello there"})
         self.assertEqual(out, ["Message queued for work.\n"] * 3)
+
+    def test_send_carries_the_sender_with_text_and_json(self):
+        out = []
+        ctx = {"service": {"base_dir": self.base_dir}, "out": out.append}
+        with remote_control.Endpoint(self.base_dir, "work") as endpoint:
+            args = ["work", "--pid", str(os.getpid()), "--from", "web chat", "hello", "there", "--json"]
+            self.assertEqual(remote_control.handle_send(args, ctx), 0)
+            self.assertEqual(endpoint.requests.get(timeout=2),
+                             {"op": "send", "text": "hello there", "from": "web chat"})
+        self.assertTrue(json.loads("".join(out))["queued"])
+
+    def test_send_carries_the_sender_with_stdin(self):
+        with remote_control.Endpoint(self.base_dir, "work") as endpoint:
+            for flag in ("-", "--stdin"):
+                with self.subTest(flag=flag):
+                    ctx = {"service": {"base_dir": self.base_dir}, "out": lambda _: None,
+                           "prompt_stdin": io.StringIO("line one\n--not a flag\n")}
+                    self.assertEqual(remote_control.handle_send(["work", "--from", "scheduler", flag], ctx), 0)
+                    self.assertEqual(endpoint.requests.get(timeout=2),
+                                     {"op": "send", "text": "line one\n--not a flag\n", "from": "scheduler"})
 
     def test_endpoint_file_carries_the_launch_pids(self):
         with remote_control.Endpoint(self.base_dir, "work", extra={"tui_pid": 5, "server_pid": 6}):
@@ -681,7 +701,7 @@ class CodexDialogueTests(unittest.TestCase):
             transport.return_value.close.side_effect = lambda: messages.put(None)
             client = remote_codex.Client(4242, "fake-capability", log)
             try:
-                client.send("fake prompt", "/work")
+                client.send("fake prompt", "/work", sender="review-agent")
                 client.interrupt()
                 deadline = time.monotonic() + 5
                 while not any(c.args[0] == "interrupted" for c in log.append.call_args_list):
@@ -692,10 +712,12 @@ class CodexDialogueTests(unittest.TestCase):
         self.assertEqual([c["method"] for c in calls], [
             "initialize", "initialized", "thread/loaded/list", "thread/resume", "turn/start", "turn/interrupt"])
         self.assertEqual(calls[-2]["params"], {
-            "threadId": "fake-thread", "input": [{"type": "text", "text": "fake prompt"}]})
+            "threadId": "fake-thread", "input": [{"type": "text", "text": "[review-agent] fake prompt"}]})
         self.assertEqual(calls[-1]["params"], {"threadId": "fake-thread", "turnId": "fake-turn"})
         self.assertEqual([c.args[0] for c in log.append.call_args_list],
                          ["queued", "working", "assistant", "interrupted"])
+        self.assertEqual(log.append.call_args_list[0].kwargs,
+                         {"source": "remote", "prompt": "fake prompt", "from": "review-agent"})
         self.assertEqual(log.append.call_args_list[2].kwargs["text"], "fake reply")
 
 
@@ -852,8 +874,18 @@ class ClaudeChannelTests(unittest.TestCase):
         state = {"turn": True}
         self.assertEqual(remote_claude.channel_events(lines[4:6], state), [("assistant", {"text": "the job finished"})])
 
+    def test_event_preserves_messages_without_a_sender(self):
+        for sender in (None, "", " \n\t", 10):
+            with self.subTest(sender=sender):
+                self.assertEqual(claude_channel.event("hello", sender)["params"], {"content": "hello"})
+
+    def test_event_sanitizes_and_limits_the_sender(self):
+        label = "web\u00a0chat " + "é" * 55
+        sender = " \x00web\r\n\u00a0chat\x1b\x85\u2028 " + "é" * 60
+        self.assertEqual(claude_channel.event("hello\nworld", sender)["params"],
+                         {"content": f"[{label}] hello\nworld", "meta": {"from": label}})
+
     def test_the_server_answers_initialize_and_forwards_inbox_lines(self):
-        from src import claude_channel
         inbox = os.path.join(tempfile.mkdtemp(), "inbox")
         open(inbox, "w").close()
         server = subprocess.Popen([sys.executable, claude_channel.__file__], stdin=subprocess.PIPE,
@@ -864,10 +896,16 @@ class ClaudeChannelTests(unittest.TestCase):
         server.stdin.flush()
         init = json.loads(server.stdout.readline())
         self.assertIn("claude/channel", init["result"]["capabilities"]["experimental"])
+        self.assertEqual(init["result"]["serverInfo"]["name"], "cdx")
         with open(inbox, "a") as handle:
             handle.write(json.dumps({"text": "hello"}) + "\n")
         self.assertEqual(json.loads(server.stdout.readline()),
                          {"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": "hello"}})
+        with open(inbox, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"text": "hello again", "from": "web\u2028 chat"}, ensure_ascii=False) + "\n")
+        self.assertEqual(json.loads(server.stdout.readline()), {
+            "jsonrpc": "2.0", "method": "notifications/claude/channel",
+            "params": {"content": "[web chat] hello again", "meta": {"from": "web chat"}}})
 
     def test_the_loop_keeps_one_tui_and_logs_the_channel_turn(self):
         base_dir, work = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -889,19 +927,27 @@ class ClaudeChannelTests(unittest.TestCase):
         while not os.path.exists(remote_control.endpoint_file(base_dir, "work")) and time.time() < deadline:
             time.sleep(0.1)
         remote_control.request(base_dir, "work", "send", "ping")
+        remote_control.request(base_dir, "work", "send", "review", sender="review-\nagent\x00")
         # The loop opens the inbox before writing its line: under load the file exists empty.
-        complete = lambda: os.path.exists(inbox) and open(inbox).read().endswith("\n")
+        complete = lambda: os.path.exists(inbox) and pathlib.Path(inbox).read_text(encoding="utf-8").count("\n") == 2
         while not complete() and time.time() < deadline:
             time.sleep(0.1)
-        with open(inbox) as handle:
-            self.assertEqual(json.loads(handle.readline()), {"text": "ping"})
+        with open(inbox, encoding="utf-8") as handle:
+            self.assertEqual([json.loads(line) for line in handle],
+                             [{"text": "ping"}, {"text": "review", "from": "review-agent"}])
         with open(transcript, "a") as handle:
             handle.write("\n".join(self.LINES[1:5]) + "\n")
         log = remote_control.events_file(base_dir, "work")
-        read = lambda: [json.loads(l)["event"] for l in open(log)] if os.path.exists(log) else []
-        while "done" not in read() and time.time() < deadline:
+        def read():
+            return [json.loads(line) for line in pathlib.Path(log).read_text(encoding="utf-8").splitlines()]
+
+        while not any(row["event"] == "done" for row in read()) and time.time() < deadline:
             time.sleep(0.1)
-        self.assertEqual(read(), ["ready", "queued", "working", "assistant", "done"])
+        events = read()
+        self.assertEqual([row["event"] for row in events], ["ready", "queued", "queued", "working", "assistant", "done"])
+        self.assertEqual(events[1]["prompt"], "ping")
+        self.assertNotIn("from", events[1])
+        self.assertEqual((events[2]["prompt"], events[2]["from"]), ("review", "review-agent"))
         self.assertEqual(starts, [False], "one TUI for the whole launch")
 
     def test_channel_interrupt_sends_escape_and_cleans_up_the_endpoint(self):

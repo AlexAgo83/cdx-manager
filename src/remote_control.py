@@ -27,10 +27,11 @@ import sys
 import threading
 from datetime import datetime, timezone
 
+from .claude_channel import sanitize_sender
 from .errors import CdxError
 from .session_helpers import _process_is_running
 
-SEND_USAGE = "Usage: cdx send <name> [--pid PID] <text> | - | --stdin | --interrupt | --status [--json]"
+SEND_USAGE = "Usage: cdx send <name> [--pid PID] ([--from LABEL] (<text> | - | --stdin) | --interrupt | --status) [--json]"
 MAX_REQUEST_BYTES = 256 * 1024
 EVENT_TEXT_LIMIT = 20000
 
@@ -259,7 +260,11 @@ class Endpoint:
             if op == "status":
                 _reply(conn, {"ok": True, **self.status_fn()})
             elif op == "send" and isinstance(request.get("text"), str) and request["text"].strip():
-                self.requests.put({"op": "send", "text": request["text"]})
+                message = {"op": "send", "text": request["text"]}
+                sender = sanitize_sender(request.get("from"))
+                if sender:
+                    message["from"] = sender
+                self.requests.put(message)
                 _reply(conn, {"ok": True, "queued": True})
             elif op == "interrupt":
                 self.requests.put({"op": "interrupt"})
@@ -287,7 +292,7 @@ def _reply(conn, payload):
         pass
 
 
-def request(base_dir, name, op, text=None, timeout=10, pid=None):
+def request(base_dir, name, op, text=None, timeout=10, pid=None, *, sender=None):
     """The client side used by `cdx send`."""
     _, info = resolve_endpoint(base_dir, name, pid)
     if not info:
@@ -298,6 +303,8 @@ def request(base_dir, name, op, text=None, timeout=10, pid=None):
     payload = {"op": op, "secret": info.get("secret")}
     if text is not None:
         payload["text"] = text
+    if sender is not None:
+        payload["from"] = sender
     try:
         with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as conn:
             conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
@@ -330,16 +337,23 @@ def handle_send(rest, ctx):
         answer, message = request(base_dir, name, "interrupt", pid=pid), f"Interrupt sent to {name}."
     elif tail == ["--status"]:
         answer, message = request(base_dir, name, "status", pid=pid), f"Status of {name}."
-    elif tail in (["-"], ["--stdin"]):
-        # Keeps the message out of argv, which other local users can read.
-        text = (ctx.get("prompt_stdin") or sys.stdin).read()
-        if not text.strip():
-            raise CdxError("cdx send: stdin was empty.")
-        answer, message = request(base_dir, name, "send", text, pid=pid), f"Message queued for {name}."
-    elif tail and not tail[0].startswith("--"):
-        answer, message = request(base_dir, name, "send", " ".join(tail), pid=pid), f"Message queued for {name}."
     else:
-        raise CdxError(SEND_USAGE)
+        sender = None
+        if tail[:1] == ["--from"]:
+            if len(tail) < 3:
+                raise CdxError(SEND_USAGE)
+            sender, tail = tail[1], tail[2:]
+        if tail in (["-"], ["--stdin"]):
+            # Keeps the message out of argv, which other local users can read.
+            text = (ctx.get("prompt_stdin") or sys.stdin).read()
+            if not text.strip():
+                raise CdxError("cdx send: stdin was empty.")
+        elif tail and not tail[0].startswith("--"):
+            text = " ".join(tail)
+        else:
+            raise CdxError(SEND_USAGE)
+        answer = request(base_dir, name, "send", text, pid=pid, sender=sender)
+        message = f"Message queued for {name}."
     if json_flag:
         _write_json(ctx, _json_success("send", message, **{k: v for k, v in answer.items() if k != "ok"}))
     else:
