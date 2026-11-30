@@ -1,5 +1,10 @@
 # Unreleased
 
+## Vision supervisor
+
+- Add `cdx vision` to assign a persistent interactive supervisor and resolve a live target using the holder, ordered fallbacks, and current quota. Include JSON reasons for the candidates checked.
+- Queue one assignment notice for a changed live holder and show the configured holder in the session list and status.
+
 ## Sender labels for remote messages
 
 - Add `cdx send --from LABEL` to prefix messages in live Claude and Codex sessions, record the sender beside the remote prompt, and include it in Claude channel metadata.
