@@ -40,6 +40,7 @@ cdx work
 | Run a prompt from a script | `cdx run --prompt "..." --json` | [Headless automation](docs/features.md#headless-automation) |
 | Inspect usage or get an alert | `cdx stats`, `cdx ready` | [Maintenance and notifications](docs/sessions-and-notifications.md) |
 | See which agents wait for you | `cdx agents --json` | [Agent state](docs/sessions-and-notifications.md#agent-state) |
+| Assign an interactive supervisor | `cdx vision` | [Vision](docs/sessions-and-notifications.md#vision) |
 | Run on an SSH worker | `cdx run NAME --remote HOST` | [Remote workers](docs/operations.md#run-codex-or-ollama-on-an-ssh-worker) |
 | Read a session's conversation | `cdx conversation NAME --json` | [Conversations](docs/sessions-and-notifications.md#read-an-interactive-conversation) |
 | Drive cdx from an MCP client | `cdx mcp serve` | [MCP server](docs/cli.md#mcp-server) |

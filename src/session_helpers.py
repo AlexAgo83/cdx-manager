@@ -67,6 +67,7 @@ RESERVED_SESSION_NAMES = {
     "unset",
     "update",
     "view",
+    "vision",
     "version",
     "--help",
     "-h",

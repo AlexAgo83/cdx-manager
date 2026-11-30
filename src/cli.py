@@ -75,6 +75,7 @@ from .cli_render import (
     format_error,
 )
 from .commands.rescue import handle_rescue
+from .commands.vision import VISION_USAGE, handle_vision, read_vision_state
 from .config import PROVIDER_OLLAMA
 from .errors import CdxError
 from .mcp_server import handle_mcp
@@ -204,6 +205,7 @@ _COMMAND_HANDLERS = {
     "unset": handle_unset,
     "update": handle_update,
     "view": handle_view,
+    "vision": handle_vision,
 }
 
 _COMMAND_ALIASES = {
@@ -250,6 +252,7 @@ def _print_help(use_color=False):
         f"  {_style('cdx status <name> [--json] [--refresh|--cached] [--timeout SECONDS]', '36', use_color)}",
         f"  {_style('cdx next [--json] [--refresh]', '36', use_color)}",
         f"  {_style('cdx agents [--max-age-hours N] [--json]', '36', use_color)}",
+        f"  {_style(VISION_USAGE[len('Usage: '):], '36', use_color)}",
         f"  {_style('cdx reset <name> [--yes] [--json]', '36', use_color)}",
         f"  {_style('cdx auth claude-token <profile> [--json]', '36', use_color)}",
         f"  {_style('cdx auth refresh <name|all> [--json]', '36', use_color)}",
@@ -599,13 +602,17 @@ def main(argv, options=None):
 
     if argv == ["--json"]:
         rows = service["format_list_rows"]()
+        holder = read_vision_state(service["base_dir"])["holder"]
         notices = _get_update_notices(service, env, options)
-        out(f"{json.dumps(_list_json_payload(rows, notices=notices), indent=2)}\n")
+        out(f"{json.dumps(_list_json_payload(rows, notices=notices, vision=holder), indent=2)}\n")
         return 0
 
     if not argv:
+        holder = read_vision_state(service["base_dir"])["holder"]
         notices = _get_update_notices(service, env, options)
         out(f"{_format_sessions(service, use_color=use_color)}\n")
+        if holder:
+            out(f"Vision: {holder}\n")
         warning_text = _update_warning_text(notices)
         if warning_text:
             out(f"{_style(warning_text, '33', use_color)}\n")
@@ -678,7 +685,7 @@ def main(argv, options=None):
     raise CdxError(f"Unknown command: {command}. Use cdx --help.")
 
 
-def _list_json_payload(rows, notices=None):
+def _list_json_payload(rows, notices=None, vision=None):
     return {
         "schema_version": API_SCHEMA_VERSION,
         "ok": True,
@@ -686,6 +693,7 @@ def _list_json_payload(rows, notices=None):
         "message": "Listed known sessions",
         "warnings": _update_notice_warnings({"update_notices": notices or [], "version": VERSION}),
         "sessions": rows,
+        "vision": vision,
     }
 
 

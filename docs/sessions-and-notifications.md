@@ -131,6 +131,43 @@ cdx ready
 cdx ready --refresh
 ```
 
+## Vision
+
+Vision is an interactive cdx session that watches for alerts about background
+agent runs and system incidents. An external orchestrator can query cdx for a
+destination and handle alert delivery.
+
+| Command | Effect |
+| --- | --- |
+| `cdx vision --set primary` | Assign the role to a registered session, replacing the current holder. When the holder changes and its control endpoint answers, cdx queues one assignment notice. |
+| `cdx vision --fallback backup,last-resort` | Replace the ordered list of registered fallback sessions. Pass `--fallback ""` to empty it. |
+| `cdx vision --clear` | Clear the holder and keep the fallback list. |
+| `cdx vision` or `cdx vision --status` | Show the holder, fallback list, current target, and reasons for the candidates checked. |
+| `cdx vision --resolve` | Print just the target session name. With no available target, stdout is empty and the exit code is 1. |
+
+Resolution checks the holder first, then the fallback list in order. A session
+must answer the same control check as `cdx send NAME --status`. Enable remote
+control with `cdx set NAME --remote-control on` before launching it. Vision
+consults the same quota readers as `cdx status`. A current exhausted quota
+skips the session. A session with no current quota reading can still be selected
+with the reason `usage_unknown`.
+
+Every command accepts `--json`. Changes return `holder` and `fallback`.
+Status and resolution also return `target` (a session name or null) and
+`candidates`, an ordered array of entries with `session` and `reason`.
+The array ends when a target qualifies or all candidates have been checked.
+Reasons are `available`, `usage_unknown`, `out_of_usage`,
+`endpoint_unavailable`, and `unknown_session` for a stored name that no longer
+exists.
+When resolution finds nobody, JSON includes `error.code: no_vision_target`
+and the exit code is 1. A failed assignment notice appears in `warnings`
+after the holder has been saved.
+
+The holder and fallback list survive relaunches in
+`$CDX_HOME/state/vision/role.json`. The default fallback list is empty.
+`cdx` and `cdx status` show the configured holder, with the `vision` field
+in JSON. Use `cdx vision --resolve` to look up the current destination.
+
 ## Persistent Launch Settings
 
 New sessions start with `power=medium` and `fast=off`, so launches are predictable without enabling fast mode. Set or override only the values you want to pin:

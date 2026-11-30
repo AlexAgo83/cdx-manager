@@ -42,6 +42,7 @@ from ..cli_helpers import (
 from ..cli_hints import write_hint
 from ..cli_render import _dim, _info, _pad_table, _style, _warn
 from ..commands.launch import handle_launch
+from ..commands.vision import read_vision_state
 from ..config import PROVIDER_CLAUDE
 from ..errors import CdxError
 from ..provider_runtime import (
@@ -941,6 +942,7 @@ def handle_status(rest, ctx):
     if len(args) == 1 and parsed["small"]:
         raise CdxError(STATUS_USAGE)
 
+    holder = read_vision_state(ctx["service"]["base_dir"])["holder"]
     auth_refresh = (
         {"errors": []}
         if parsed["cached"]
@@ -996,9 +998,11 @@ def handle_status(rest, ctx):
             *_update_notice_warnings(ctx),
         ]
         if parsed["json"]:
-            _write_json(ctx, _json_success("status", f"Collected status for {args[0]}", warnings=output_warnings, session=row))
+            _write_json(ctx, _json_success("status", f"Collected status for {args[0]}", warnings=output_warnings, session=row, vision=holder))
             return 0
         ctx["out"](f"{_format_status_detail(row, use_color=ctx['use_color'])}\n")
+        if holder:
+            ctx["out"](f"Vision: {holder}\n")
         _write_refresh_warnings(refresh_errors, ctx, rows=[row])
         _write_update_notice(ctx)
         write_hint(ctx)
@@ -1019,9 +1023,11 @@ def handle_status(rest, ctx):
         *_update_notice_warnings(ctx),
     ]
     if parsed["json"]:
-        _write_json(ctx, _json_success("status", "Collected session status rows", warnings=output_warnings, rows=rows))
+        _write_json(ctx, _json_success("status", "Collected session status rows", warnings=output_warnings, rows=rows, vision=holder))
         return 0
     ctx["out"](f"{_format_status_rows(rows, use_color=ctx['use_color'], small=parsed['small'])}\n")
+    if holder:
+        ctx["out"](f"Vision: {holder}\n")
     _write_refresh_warnings(refresh_errors, ctx, rows=rows)
     _write_update_notice(ctx)
     write_hint(ctx)
