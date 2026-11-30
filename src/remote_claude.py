@@ -516,8 +516,9 @@ def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None):
             except queue.Empty:
                 continue
             if request["op"] == "send":
-                log.append("queued", source="remote", prompt=request["text"])
+                sender = {"from": request["from"]} if "from" in request else {}
+                log.append("queued", source="remote", prompt=request["text"], **sender)
                 with open(inbox, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"text": request["text"]}, ensure_ascii=False) + "\n")
+                    handle.write(json.dumps({"text": request["text"], **sender}, ensure_ascii=False) + "\n")
             elif request["op"] == "interrupt" and pane:
                 _tmux("send-keys", "-t", pane, "Escape")

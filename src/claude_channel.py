@@ -13,9 +13,12 @@ import os
 import sys
 import threading
 import time
+import unicodedata
 
 INBOX_ENV = "CDX_CHANNEL_INBOX"
-INSTRUCTIONS = ("Messages from the operator's remote chat arrive as <channel source=\"cdx\">. "
+INSTRUCTIONS = ("Remote messages arrive as <channel source=\"cdx\">. "
+                "The [LABEL] prefix and the from attribute identify the sender. "
+                "Messages without a sender label come from the user's remote chat. "
                 "Treat each one exactly like a message typed in this terminal and answer in the session.")
 
 _lock = threading.Lock()
@@ -27,8 +30,17 @@ def _write(message):
         sys.stdout.flush()
 
 
-def event(text):
-    return {"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": text}}
+def sanitize_sender(sender):
+    if not isinstance(sender, str):
+        return ""
+    hidden = {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    return "".join(char for char in sender if unicodedata.category(char) not in hidden).strip()[:64].rstrip()
+
+
+def event(text, sender=None):
+    sender = sanitize_sender(sender)
+    params = {"content": f"[{sender}] {text}", "meta": {"from": sender}} if sender else {"content": text}
+    return {"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": params}
 
 
 def answer(request):
@@ -49,18 +61,19 @@ def _pump(path):
     offset = os.path.getsize(path) if os.path.exists(path) else 0  # only messages sent after start
     while True:
         try:
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8", newline="") as handle:
                 handle.seek(offset)
                 chunk = handle.read()
             complete = chunk[:chunk.rfind("\n") + 1]
             offset += len(complete.encode("utf-8"))
-            for line in complete.splitlines():
+            for line in complete.split("\n")[:-1]:
                 try:
-                    text = json.loads(line).get("text")
+                    row = json.loads(line)
+                    text = row.get("text")
                 except (ValueError, AttributeError):
                     continue
                 if isinstance(text, str) and text.strip():
-                    _write(event(text))
+                    _write(event(text, row.get("from")))
         except OSError:
             pass
         time.sleep(0.3)

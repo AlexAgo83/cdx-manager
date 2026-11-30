@@ -1,5 +1,9 @@
 # Unreleased
 
+## Sender labels for remote messages
+
+- Add `cdx send --from LABEL` to prefix messages in live Claude and Codex sessions, record the sender beside the remote prompt, and include it in Claude channel metadata.
+
 ## Explicit busy-profile launches (#161)
 
 - Add `--on-busy allow` (also `--on-busy=allow`) to launch a second session without confirmation, including without a terminal and with `--json`. Print the existing shared-login warning to stderr. Support task, directory, prompt and resume launches; keep `ask` as the default and preserve `fail`.
