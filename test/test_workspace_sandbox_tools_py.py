@@ -11,6 +11,7 @@ import pytest
 
 from src import workspace_sandbox
 from src.remote_run import worker_input
+from src.run_signals import prepare_signal_file
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux bubblewrap confinement')
 
@@ -65,7 +66,9 @@ def test_tool_mounts_and_environment(repository, tmp_path, implementation, monke
     # Shipped code carries its own globals.
     implementation.sandbox_command.__globals__['CACHE'] = cache
     monkeypatch.setattr(shutil, 'which', lambda name, path=None: '/usr/bin/' + name)
-    args, env = implementation.sandbox_command(['git', 'status'], tree, network=False, writable=writable,
+    signal_path = tmp_path / 'artifacts' / 'signals.jsonl'
+    prepare_signal_file(signal_path)
+    args, env = implementation.sandbox_command(['git', 'status'], tree, network=False, writable=writable, signal_path=str(signal_path),
                                                source={'PATH': '/usr/bin', 'RTK_DB_PATH': str(key), 'SSH_AUTH_SOCK': str(key)})
     assert env['PATH'].endswith(str(Path.home() / '.local/bin'))
     assert env['RTK_DB_PATH'] == '/cache/rtk/history.db'
@@ -80,7 +83,11 @@ def test_tool_mounts_and_environment(repository, tmp_path, implementation, monke
     assert str(source / '.git' / 'refs') in args
     assert str(source / '.git' / 'packed-refs') in args
     assert str(key) not in args
-    assert '--bind' not in args[args.index(str(tree)) + 1:]
+    assert env['CDX_SIGNAL_FILE'] == '/tmp/cdx-signals.jsonl'
+    index = args.index(str(signal_path))
+    assert args[index - 1:index + 2] == ['--bind', str(signal_path), env['CDX_SIGNAL_FILE']]
+    assert str(signal_path.parent) not in args
+    assert args[args.index(str(tree)) + 1:].count('--bind') == 1
 
 
 def test_real_git_with_selected_metadata(repository, tmp_path, implementation, monkeypatch):
@@ -140,7 +147,7 @@ def test_real_sandbox_git_rtk_and_secret_boundary(repository, tmp_path, implemen
     # PATH deliberately omits ~/.local/bin, as on noninteractive SSH launches.
     tool_env = {'PATH': os.defpath, 'GH_TOKEN': 'synthetic-secret', 'GIT_CONFIG_GLOBAL': str(key)}
     script = r'''
-import os, pathlib, sqlite3, subprocess, sys
+import json, os, pathlib, sqlite3, subprocess, sys
 
 def git(*args):
     return subprocess.check_output(['git', *args], text=True, stderr=subprocess.STDOUT)
@@ -152,6 +159,8 @@ assert 'history-branch' in git('branch', '-a')
 assert git('rev-parse', '--show-toplevel').strip() == os.getcwd()
 assert git('status', '--porcelain') == ''
 assert git('diff') == ''
+with open(os.environ['CDX_SIGNAL_FILE'], 'a', encoding='utf-8') as output:
+    output.write(json.dumps({'level': 'warning', 'text': 'Signal from the sandbox'}) + '\n')
 if sys.argv[3] == 'True':
     pathlib.Path('tracked.txt').write_text('changed\n')
     assert '+changed' in git('diff')
@@ -183,12 +192,15 @@ assert db.is_file()
 with sqlite3.connect(db) as connection:
     assert connection.execute('select count(*) from commands').fetchone()[0] > 0
 '''
+    signal_path = tmp_path / 'artifacts' / 'signals.jsonl'
+    prepare_signal_file(signal_path)
     args, env = implementation.sandbox_command(
         ['python3', '-c', script, str(key), str(source / '.git/config'), str(writable)], tree,
-        network=False, writable=writable, source=tool_env)
+        network=False, writable=writable, source=tool_env, signal_path=str(signal_path))
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (cache / 'rtk/history.db').is_file()
+    assert json.loads(signal_path.read_text()) == {'level': 'warning', 'text': 'Signal from the sandbox'}
 
 
 def test_user_toolchains_are_mounted_read_only_and_discoverable(tmp_path, implementation, monkeypatch):

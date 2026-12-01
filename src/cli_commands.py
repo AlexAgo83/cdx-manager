@@ -150,6 +150,7 @@ from .commands.runs import (  # noqa: F401
     _tail_file_lines,
     handle_run,
     handle_run_report,
+    handle_run_signals,
     handle_run_status,
     handle_run_tail,
     handle_runs,

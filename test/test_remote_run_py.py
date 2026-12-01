@@ -120,6 +120,12 @@ if os.environ.get('FAKE_ISOLATE'):
 home = pathlib.Path(os.environ['CODEX_HOME'])
 auth = json.loads((home / 'auth.json').read_text())
 assert str(home).startswith('/dev/shm/')
+if os.environ.get('FAKE_MODE') == 'signal':
+    assert 'CDX_SIGNAL_FILE' in sys.argv[-1]
+    with open(os.environ['CDX_SIGNAL_FILE'], 'a', encoding='utf-8') as output:
+        output.write(json.dumps({'level': 'blocked', 'text': 'Waiting: ' + auth['tokens']['id_token']}) + '\\n')
+    while not pathlib.Path('release').exists():
+        time.sleep(0.05)
 assert (home / 'auth.json').stat().st_mode & 0o777 == 0o600
 assert home.stat().st_mode & 0o777 == 0o700
 assert auth['tokens']['refresh_token'] == ''
@@ -180,6 +186,9 @@ if 'EXAMPLE_ROOT' in os.environ:
 for index, arg in enumerate(args):
     if arg == '--ro-bind' and args[index+2] == '/home/agent/.codex/auth.json':
         os.environ['CODEX_HOME'] = str(__import__('pathlib').Path(args[index+1]).parent)
+    if arg == '--bind' and args[index+2] == '/tmp/cdx-signals.jsonl':
+        assert os.environ['CDX_SIGNAL_FILE'] == args[index+2]
+        os.environ['CDX_SIGNAL_FILE'] = args[index+1]
 command = args[args.index('--')+1:]
 os.execv(command[0], command)
 """,
@@ -602,6 +611,43 @@ class RemoteCommandTests(CliTestBase):
             time.sleep(0.1)
         assert registry.get(result['run_id'])['status'] == 'succeeded'
         assert not list(self.worker_root.glob('run-*'))
+
+    def test_isolated_detached_signal_arrives_while_worker_is_running(self):
+        service, _, _ = self.setup_session()
+        self.monkeypatch.setenv('CDX_HOME', service['base_dir'])
+        self.monkeypatch.setenv('FAKE_MODE', 'signal')
+        self.monkeypatch.setenv('FAKE_ISOLATE', '1')
+        out = self.make_io()
+        assert main(['run', 'work', '--remote', 'worker', '--cwd', str(self.directory), '--prompt', 'Work',
+                     '--isolate-workspace', '--detach', '--timeout-seconds', '15', '--json'],
+                    self.make_run_ctx(out, service)) == 0
+        run_id = json.loads(out['stdout'].getvalue())['run_id']
+        registry = RunRegistry(service['base_dir'])
+        deadline = time.monotonic() + 10
+        try:
+            while True:
+                status = self.make_io()
+                assert main(['run-status', run_id, '--json'], self.make_run_ctx(status, service)) == 0
+                run = json.loads(status['stdout'].getvalue())['run']
+                assert run['status'] == 'running'
+                if run['signal_count']:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            out = self.make_io()
+            assert main(['run-signals', run_id, '--json'], self.make_run_ctx(out, service)) == 0
+            [received] = json.loads(out['stdout'].getvalue())['signals']
+            assert run['last_signal'] == received
+            assert received['index'] == 1
+            assert received['level'] == 'blocked'
+            assert received['text'] == 'Waiting: [REDACTED]'
+            assert received['first_seen_at'].endswith('Z')
+        finally:
+            (self.directory / 'release').touch()
+        while registry.get(run_id)['status'] == 'running':
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert registry.get(run_id)['status'] == 'succeeded'
 
     def test_busy_is_shared(self):
         service, _, _ = self.setup_session()

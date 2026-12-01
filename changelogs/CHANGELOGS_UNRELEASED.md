@@ -1,5 +1,10 @@
 # Unreleased
 
+## Agent signals
+
+- Give headless agents a writable signal file via `CDX_SIGNAL_FILE`, including in isolated workspaces. Relay remote signals over the existing SSH run transport.
+- Add `cdx run-signals <run_id> [--since N] --json` with indexed, timestamped signals and include the count and latest signal in `cdx run-status --json`.
+
 ## Run activity and stalls
 
 - Report `last_activity_at`, `stalled` and `stall_reason` in `cdx run-status --json` and `cdx runs --json` for local and SSH worker runs. Track changes in a bounded stdout tail, ignore lock-wait messages, and flag idle runs or runs exceeding three times their kind's recent successful median duration.

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 # Supplied by the controller before this module is executed.
 SANDBOX_SOURCE = globals().get('SANDBOX_SOURCE', '')
 OLLAMA_SOURCE = globals().get('OLLAMA_SOURCE', '')
+SIGNAL_SOURCE = globals().get('SIGNAL_SOURCE', '')
 OBSERVATION_MODULES = globals().get('OBSERVATION_MODULES', {})
 OBSERVATION_LIMITS = globals().get('OBSERVATION_LIMITS', (128 * 1024 * 1024, 1))
 
@@ -170,6 +171,10 @@ def main():
         if stopped.is_set():
             return 130
         os.umask(0o077)
+        signals = {'__name__': 'cdx_run_signals'}
+        exec(compile(SIGNAL_SOURCE, 'run_signals.py', 'exec'), signals)
+        signal_path = str(home / 'signals' / 'signals.jsonl')
+        signals['prepare_signal_file'](signal_path)
         if agy:
             namespace = {'__name__': 'cdx_workspace_sandbox'}
             exec(compile(SANDBOX_SOURCE, 'workspace_sandbox.py', 'exec'), namespace)
@@ -181,6 +186,7 @@ def main():
             command, env = namespace['sandbox_command'](
                 ['agy', *payload['args']], pathlib.Path(payload['cwd']), network=False,
                 writable=payload['writable'], source=dict(os.environ), provider='antigravity',
+                signal_path=signal_path,
                 observation_home=attempt_home, gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
         elif claude:
             claude_home = home / 'claude-home'
@@ -192,6 +198,7 @@ def main():
             command, env = namespace['sandbox_command'](
                 ['claude', *payload['args']], pathlib.Path(payload['cwd']), network=payload['network'],
                 writable=payload['writable'], source=dict(os.environ), provider='claude',
+                signal_path=signal_path,
                 observation_home=str(claude_home), claude_token_stdin=True, gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
         else:
             (home / 'auth.json').write_text(json.dumps(auth))
@@ -200,6 +207,7 @@ def main():
             env = {key: value for key, value in os.environ.items()
                    if key not in ('OPENAI_API_KEY', 'OPENAI_ACCESS_TOKEN', 'CODEX_ACCESS_TOKEN', 'CODEX_API_KEY', 'CODEX_HOME')}
             env['CODEX_HOME'] = str(home)
+            env[signals['SIGNAL_ENV']] = signal_path
             command = ['codex', *payload['args']]
             if payload.get('isolate_workspace'):
                 (home / 'sessions').mkdir(mode=0o700)
@@ -215,7 +223,11 @@ def main():
                 command, env = namespace['sandbox_command'](
                     ['codex', *args], pathlib.Path(payload['cwd']), network=payload['network'],
                     writable=payload['writable'], source=env, auth_home=str(home), provider='codex',
+                    signal_path=signal_path,
                     observation_home=str(home / 'sessions'), gpu=payload.get('gpu', False), ro_inputs=payload.get('ro_inputs'))
+            elif payload['writable'] and '--dangerously-bypass-approvals-and-sandbox' not in command:
+                index = command.index('--') if '--' in command else len(command)
+                command[index:index] = ['--add-dir', str(pathlib.Path(signal_path).parent)]
         started_at = datetime.now(timezone.utc).isoformat()
         child = subprocess.Popen(command, cwd=payload['cwd'], env=env,
                                  stdin=subprocess.PIPE if claude else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -234,6 +246,15 @@ def main():
         usage_reader, observation_reader = observation_runtime()
         stdout_path = home / 'stdout.jsonl'
         stdout_path.touch(mode=0o600)
+        signal_offset = 0
+
+        def forward_signals():
+            nonlocal signal_offset
+            records, signal_offset = signals['read_signals'](signal_path, signal_offset, secrets=secrets)
+            if records:
+                with output_lock:
+                    for record in records:
+                        print(json.dumps({'stream': 'signal', 'signal': record}), flush=True)
 
         def snapshot():
             if claude or agy:
@@ -286,10 +307,12 @@ def main():
             try:
                 child.wait(timeout=0.25)
             except subprocess.TimeoutExpired:
+                forward_signals()
                 snapshot()
         result = child.returncode
         for thread in threads:
             thread.join()
+        forward_signals()
         snapshot()
         if time.time() >= payload.get('expires_at', float('inf')):
             print('Remote temporary credential expired; start a new run from the controller.', file=sys.stderr)

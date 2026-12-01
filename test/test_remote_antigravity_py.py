@@ -153,7 +153,10 @@ import json, os, sys
 from pathlib import Path
 assert os.environ['HOME'] == os.environ['FAKE_PROFILE_HOME']
 assert (Path.home() / '.gemini/antigravity-cli/antigravity-oauth-token').read_text() == 'fake-local-profile-token'
-assert sys.argv[1:] == ['-p', 'Work', '--output-format', 'json']
+assert sys.argv[1] == '-p'
+assert 'CDX_SIGNAL_FILE' in sys.argv[2] and sys.argv[2].endswith('Work')
+assert sys.argv[3:] == ['--output-format', 'json']
+assert Path(os.environ['CDX_SIGNAL_FILE']).is_file()
 print(json.dumps({'status': 'SUCCESS', 'response': 'Local profile used'}))
 ''')
     monkeypatch.setenv('FAKE_PROFILE_HOME', session['authHome'])
