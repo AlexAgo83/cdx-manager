@@ -47,7 +47,8 @@ def start(session, cwd, transcript, env=None, popen=subprocess.Popen):
         return None
     executable = env.get("CDX_BIN") or shutil.which("cdx", path=env.get("PATH")) or "cdx"
     argv = [
-        executable, "run", "--provider", session["provider"], "--cwd", cwd, "--kind", "retro",
+        # No provider pin: the retro is automatic work, so it follows the account priority and policy.
+        executable, "run", "--cwd", cwd, "--kind", "retro",
         "--permission", "read-only", "--power", "low", "--detach", "--json",
         "--prompt", PROMPT.format(transcript=transcript, cwd=cwd),
     ]

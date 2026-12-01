@@ -22,7 +22,8 @@ class RetroTests(unittest.TestCase):
 
     def test_a_long_session_starts_a_read_only_detached_retro(self):
         argv = retro.start(self.session, "/repo", self.transcript, env={"CDX_BIN": "/bin/cdx"}, popen=self._popen)
-        self.assertEqual(argv[:4], ["/bin/cdx", "run", "--provider", "claude"])
+        self.assertEqual(argv[:2], ["/bin/cdx", "run"])
+        self.assertNotIn("--provider", argv, "a retro follows the automatic account choice")
         for flag, value in (("--kind", "retro"), ("--permission", "read-only"), ("--power", "low"), ("--cwd", "/repo")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
         self.assertIn("--detach", argv)
