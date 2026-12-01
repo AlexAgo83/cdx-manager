@@ -7,7 +7,6 @@ worth keeping, each with where it belongs (memory, runbook, skill, CLAUDE.md).
 It changes nothing: `cdx retro` shows the reports, and the user decides.
 """
 
-import json
 import os
 import shutil
 import subprocess
@@ -47,7 +46,8 @@ def start(session, cwd, transcript, env=None, popen=subprocess.Popen):
         return None
     executable = env.get("CDX_BIN") or shutil.which("cdx", path=env.get("PATH")) or "cdx"
     argv = [
-        executable, "run", "--provider", session["provider"], "--cwd", cwd, "--kind", "retro",
+        # No provider pin: the retro is automatic work, so it follows the account priority and policy.
+        executable, "run", "--cwd", cwd, "--kind", "retro",
         "--permission", "read-only", "--power", "low", "--detach", "--json",
         "--prompt", PROMPT.format(transcript=transcript, cwd=cwd),
     ]
@@ -88,23 +88,19 @@ def reports(registry, limit=5):
         payload = run.get("final_payload") if isinstance(run.get("final_payload"), dict) else {}
         found.append({"run_id": run.get("run_id"), "status": run.get("status"), "cwd": run.get("cwd"),
                       "started_at": run.get("started_at"), "session": run.get("session"),
-                      "report": _result_text(payload.get("stdout_path"))})
+                      "report": _result_text(run, payload)})
         if len(found) >= limit:
             break
     return found
 
 
-def _result_text(stdout_path):
-    """The answer of a finished run: Claude's `result`, else where to read it."""
+def _result_text(run, payload):
+    """The answer of a finished run in any provider's format (a retro may run on another provider)."""
+    from .run_registry import final_message
+    stdout_path = payload.get("stdout_path") or (run.get("artifacts") or {}).get("stdout_path")
     if not stdout_path or not os.path.isfile(stdout_path):
         return None
-    try:
-        with open(stdout_path, encoding="utf-8") as handle:
-            document = json.load(handle)
-    except (OSError, ValueError):
-        return f"(see {stdout_path})"
-    result = document.get("result") if isinstance(document, dict) else None
-    return result if isinstance(result, str) else f"(see {stdout_path})"
+    return final_message({"final_payload": payload, "artifacts": {"stdout_path": stdout_path}}) or f"(see {stdout_path})"
 
 
 def handle_retro(rest, ctx):

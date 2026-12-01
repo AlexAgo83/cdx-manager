@@ -22,7 +22,8 @@ class RetroTests(unittest.TestCase):
 
     def test_a_long_session_starts_a_read_only_detached_retro(self):
         argv = retro.start(self.session, "/repo", self.transcript, env={"CDX_BIN": "/bin/cdx"}, popen=self._popen)
-        self.assertEqual(argv[:4], ["/bin/cdx", "run", "--provider", "claude"])
+        self.assertEqual(argv[:2], ["/bin/cdx", "run"])
+        self.assertNotIn("--provider", argv, "a retro follows the automatic account choice")
         for flag, value in (("--kind", "retro"), ("--permission", "read-only"), ("--power", "low"), ("--cwd", "/repo")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
         self.assertIn("--detach", argv)
@@ -43,16 +44,21 @@ class RetroTests(unittest.TestCase):
     def test_reports_read_the_result_of_finished_retro_runs(self):
         stdout = os.path.join(self.dir, "out.json")
         with open(stdout, "w", encoding="utf-8") as handle:
-            json.dump({"result": "## Verdict\nnothing to learn"}, handle)
+            json.dump({"type": "result", "result": "## Verdict\nnothing to learn"}, handle)
+        codex = os.path.join(self.dir, "codex.jsonl")
+        with open(codex, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "## Verdict\nkeep tests short"}}) + "\n")
 
         class Registry:
             def list(self, limit=20):
                 return [{"run_id": "a", "kind": "assistant"},
-                        {"run_id": "b", "kind": "retro", "status": "succeeded", "final_payload": {"stdout_path": stdout}}]
+                        {"run_id": "b", "kind": "retro", "status": "succeeded", "final_payload": {"stdout_path": stdout}},
+                        {"run_id": "c", "kind": "retro", "status": "succeeded", "final_payload": {"stdout_path": codex}}]
 
-        (report,) = retro.reports(Registry())
-        self.assertEqual(report["run_id"], "b")
-        self.assertIn("nothing to learn", report["report"])
+        claude, codex_report = retro.reports(Registry())
+        self.assertEqual(claude["run_id"], "b")
+        self.assertIn("nothing to learn", claude["report"])
+        self.assertIn("keep tests short", codex_report["report"], "a retro run on Codex is read too")
 
 
 if __name__ == "__main__":
