@@ -649,6 +649,10 @@ def handle_config(rest, ctx):
             f"Unknown session: {parsed['name']}. Run cdx configs to inspect existing sessions or "
             f"cdx add {parsed['name']} to create it."
         )
+    if parsed.get("settings"):
+        if session["provider"] != PROVIDER_CLAUDE:
+            raise CdxError("Automatic handoff requires a Claude profile.")
+        session = ctx["service"]["set_launch_settings"](session["name"], parsed["settings"])
     message = f"Launch settings for {parsed['name']}"
     if parsed["json"]:
         _write_json(ctx, _json_success("config", message, session=session, launch=session.get("launch") or {}))

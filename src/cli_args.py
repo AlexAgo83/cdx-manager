@@ -40,7 +40,8 @@ LABEL_USAGE = "Usage: cdx label <name> <label> [--json] | cdx label <name> --cle
 SET_USAGE = "Usage: cdx set <name>|--sessions all|a,b|--provider PROVIDER [--power minimal|low|medium|high|xhigh] [--permission review|default|auto|full] [--fast on|off] [--rtk on|off] [--logics on|off] [--notify on|off] [--agent-state on|off] [--status-line on|off] [--notify-preview on|off] [--scrub-env on|off] [--shared-memory on|off] [--retro on|off] [--auto-trust-folder on|off] [--auto-trust-hooks on|off] [--codex-update-prompt on|off] [--policy use|ask-first|never] [--model MODEL] [--fallback-model MODEL[,MODEL...]] [--budget USD] [--extra-args 'ARGS'] [--priority 0..100] [--max-parallel 0..5] [--json]"
 UNSET_USAGE = "Usage: cdx unset <name>|--sessions all|a,b|--provider PROVIDER (--power|--reasoning-effort|--permission|--fast|--rtk|--logics|--notify|--agent-state|--status-line|--notify-preview|--scrub-env|--shared-memory|--retro|--auto-trust-folder|--auto-trust-hooks|--codex-update-prompt|--policy|--model|--fallback-model|--budget|--extra-args|--priority|--max-parallel|--all) [--json]"
 SETTING_ALIAS_USAGE = "Usage: cdx power|perm|fast|model <name|all|provider:PROVIDER|a,b> <value|default> [--json]"
-CONFIG_USAGE = "Usage: cdx config <name> [--json]"
+CONFIG_USAGE = ("Usage: cdx config <name> [--json] | "
+                "cdx config <name> (handoff on|off | handoff-threshold 1..100) [--json]")
 CONFIGS_USAGE = "Usage: cdx configs [--json]"
 HISTORY_USAGE = "Usage: cdx history [name] [--cwd PATH] [--interactive] [--limit N] [--summary] [--since 7d|today|DATE] [--from DATE] [--to DATE] [--json]"
 STATS_USAGE = "Usage: cdx stats [name] [--since 7d|today|DATE] [--from DATE] [--to DATE] [--by session|project|model|day] [--json]"
@@ -389,10 +390,13 @@ def _parse_unset_args(args):
 def _parse_config_args(args):
     parsed = _parse_flag_args(args, {
         "--json": {"key": "json", "type": "bool", "default": False},
-    }, CONFIG_USAGE, positionals_key="names", max_positionals=1)
-    if len(parsed["names"]) != 1:
-        raise CdxError(CONFIG_USAGE)
-    return {"name": parsed["names"][0], "json": parsed["json"]}
+    }, CONFIG_USAGE, positionals_key="names", max_positionals=3)
+    names = parsed["names"]
+    if len(names) == 1:
+        return {"name": names[0], "json": parsed["json"]}
+    if len(names) == 3 and names[1] in ("handoff", "handoff-threshold"):
+        return {"name": names[0], "json": parsed["json"], "settings": {names[1].replace("-", "_"): names[2]}}
+    raise CdxError(CONFIG_USAGE)
 
 
 def _parse_configs_args(args):

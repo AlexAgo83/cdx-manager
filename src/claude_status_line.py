@@ -123,6 +123,7 @@ def provision(session, base_dir):
 
 
 CONTEXT_FILE = ".cdx-context.json"
+HANDOFF_CONTEXT_PATH_ENV = "CDX_HANDOFF_CONTEXT_PATH"
 
 
 def record_context(raw, env=None):
@@ -154,15 +155,20 @@ def record_context(raw, env=None):
     record = {"session_id": str(data.get("session_id") or "")[:80], "used_pct": used,
               "size": size if isinstance(size, int) and size > 0 else None,
               "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-    path = os.path.join(home, CONTEXT_FILE)
-    try:
-        temporary = f"{path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(record, handle)
-        os.replace(temporary, path)
-    except OSError:
-        return False
-    return True
+    paths = [os.path.join(home, CONTEXT_FILE)]
+    if handoff_path := env.get(HANDOFF_CONTEXT_PATH_ENV):
+        paths.append(handoff_path)
+    written = False
+    for path in paths:
+        try:
+            temporary = f"{path}.{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            os.replace(temporary, path)
+            written = True
+        except OSError:
+            pass
+    return written
 
 
 def main(argv=None, stdout=None, env=None, stdin=None):

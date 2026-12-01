@@ -37,6 +37,7 @@ cdx work
 | Keep logins and settings separate | `cdx add`, `cdx <name>`, `cdx set` | [Isolated sessions](docs/features.md#isolated-multi-account-sessions) |
 | Continue work in another session | `cdx handoff source target` | [Context handoff](docs/features.md#context-handoff) |
 | Start a fresh conversation with a handoff | `cdx restart <name>` | [Restart with a handoff](docs/cli.md#restart-with-a-handoff) |
+| Hand off long Claude sessions automatically | `cdx config <name> handoff on` | [Automatic Claude handoff](docs/cli.md#automatic-claude-handoff) |
 | Start another session on a busy profile | `cdx <name> --on-busy allow` | [Launch policies](docs/cli.md) |
 | Run a prompt from a script | `cdx run --prompt "..." --json` | [Headless automation](docs/features.md#headless-automation) |
 | Inspect usage or get an alert | `cdx stats`, `cdx ready` | [Maintenance and notifications](docs/sessions-and-notifications.md) |

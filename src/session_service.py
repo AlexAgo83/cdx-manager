@@ -158,6 +158,8 @@ def _has_control_chars(text):
 
 
 def _normalize_launch_settings(settings, mark_fast_service_tier=True):
+    from .claude_handoff import normalize_threshold
+
     normalized = {}
     if not settings:
         return normalized
@@ -187,6 +189,10 @@ def _normalize_launch_settings(settings, mark_fast_service_tier=True):
     for key, label in _ON_OFF_SETTINGS.items():
         if key in settings and settings[key] is not None:
             normalized[key] = _parse_on_off(settings[key], label)
+    if settings.get("handoff") is not None:
+        normalized["handoff"] = _parse_on_off(settings["handoff"], "handoff")
+    if settings.get("handoff_threshold") is not None:
+        normalized["handoff_threshold"] = normalize_threshold(settings["handoff_threshold"])
     if normalized.get("fast") is True and (mark_fast_service_tier or settings.get("fastMode") == "service_tier"):
         normalized["fastMode"] = "service_tier"
     if "model" in settings and settings["model"] is not None:

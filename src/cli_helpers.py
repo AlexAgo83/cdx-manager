@@ -315,6 +315,8 @@ def _format_launch_config(session, use_color=False):
         ("agent_state", "Agent state"),
         ("remote_control", "Remote control"),
         ("status_line", "Claude quota status line"),
+        ("handoff", "Automatic handoff"),
+        ("handoff_threshold", "Handoff threshold"),
         ("notify_preview", "Response preview"),
         ("scrub_env", "Scrub agent env"),
         ("shared_memory", "Shared memory"),
@@ -330,7 +332,7 @@ def _format_launch_config(session, use_color=False):
         ("policy", "Policy"),
         ("max_parallel", "Max parallel"),
     ]:
-        if key == "status_line" and session["provider"] != "claude":
+        if key in ("status_line", "handoff", "handoff_threshold") and session["provider"] != "claude":
             continue
         if key == "codex_update_prompt" and session["provider"] != "codex":
             continue
@@ -354,6 +356,12 @@ def _format_launch_settings_hint(name="<name>"):
     )
 
 def _format_launch_setting_value(launch, key, use_color=False):
+    if key == "handoff":
+        return _style("on", "32", use_color) if launch.get(key) is True else _dim("off", use_color)
+    if key == "handoff_threshold":
+        from .claude_handoff import handoff_threshold
+
+        return f"{handoff_threshold(launch)}%"
     if key in ("fast", "rtk", "logics", "notify", "agent_state", "remote_control", "status_line", "notify_preview", "scrub_env", "shared_memory", "retro", "auto_trust_folder", "auto_trust_hooks", "codex_update_prompt"):
         if launch.get(key) is True:
             return _style("on", "32", use_color)

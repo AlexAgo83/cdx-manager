@@ -189,6 +189,7 @@ class Endpoint:
         self.requests = queue.Queue()
         self.restart = None
         self._restart_lock = threading.Lock()
+        self._requests_paused = False
         self.status_fn = status_fn or (lambda: {})
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.bind(("127.0.0.1", 0))
@@ -254,6 +255,24 @@ class Endpoint:
             return None
         return request
 
+    def pause_requests(self):
+        with self._restart_lock:
+            if (self.restart and self.restart.status["state"] == "waiting") or not self.requests.empty():
+                return False
+            self._requests_paused = True
+            return True
+
+    def resume_requests(self):
+        with self._restart_lock:
+            self._requests_paused = False
+
+    def _enqueue(self, request):
+        with self._restart_lock:
+            if self._requests_paused or self._stopped.is_set():
+                return {"ok": False, "error": "The launch is handing off. Retry on the replacement."}
+            self.requests.put(request)
+            return {"ok": True, **({"queued": True} if request["op"] == "send" else {})}
+
     def _serve(self):
         while not self._stopped.is_set():
             try:
@@ -281,7 +300,7 @@ class Endpoint:
 
                 try:
                     with self._restart_lock:
-                        if self._stopped.is_set():
+                        if self._stopped.is_set() or self._requests_paused:
                             raise CdxError("The launch is closing.")
                         restart = RestartRequest(self, _timeout(request.get("seconds")))
                         status = restart.start()
@@ -294,11 +313,9 @@ class Endpoint:
                 sender = sanitize_sender(request.get("from"))
                 if sender:
                     message["from"] = sender
-                self.requests.put(message)
-                _reply(conn, {"ok": True, "queued": True})
+                _reply(conn, self._enqueue(message))
             elif op == "interrupt":
-                self.requests.put({"op": "interrupt"})
-                _reply(conn, {"ok": True})
+                _reply(conn, self._enqueue({"op": "interrupt"}))
             else:
                 _reply(conn, {"ok": False, "error": "unknown operation"})
 
