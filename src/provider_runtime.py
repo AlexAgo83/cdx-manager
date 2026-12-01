@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 
 from .agent_notify import launch_notify_env, notifications_enabled
@@ -1788,7 +1789,18 @@ def _native_command(command, env=None):
     return resolved
 
 
-def _remote_claude_plan(session, action, spec, cwd, env_override, base_dir):
+def _automatic_claude_handoff(session, action, base_dir, pane):
+    from .claude_handoff import handoff_enabled
+
+    incompatible = {"--", "--settings", "--continue", "-c", "--resume", "-r", "--session-id",
+                    "--fork-session", "--no-session-persistence"}
+    return (base_dir and pane and os.name != "nt" and handoff_enabled(session)
+            and action in ("launch", "resume")
+            and not session.get("signal_path")
+            and not any(arg.split("=", 1)[0] in incompatible for arg in _extra_args(session)))
+
+
+def _remote_claude_plan(session, action, spec, cwd, env_override, base_dir, automatic_handoff=False):
     """What remote control needs for this launch, or None to launch as usual.
 
     Only an interactive Claude launch or resume on a terminal, with the session
@@ -1797,7 +1809,7 @@ def _remote_claude_plan(session, action, spec, cwd, env_override, base_dir):
     """
     from .remote_control import remote_control_enabled
 
-    if not (base_dir and remote_control_enabled(session) and session.get("provider") == PROVIDER_CLAUDE
+    if not (base_dir and (automatic_handoff or remote_control_enabled(session)) and session.get("provider") == PROVIDER_CLAUDE
             and action in ("launch", "resume") and _stream_is_tty(sys.stdin)):
         return None
     conversation_id = _conversation_id(session)
@@ -1875,12 +1887,16 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
                                       initial_prompt=None, lifecycle_callback=None,
                                       remote_base_dir=None):
     spawn = spawn or subprocess.Popen
+    pane = os.environ.get("TMUX_PANE")
+    automatic = (_automatic_claude_handoff(session, action, remote_base_dir, pane)
+                 and _stream_is_tty(sys.stdin) and _conversation_id(session))
+    capture = {"capture_transcript": False} if automatic else {}
     if action == "launch":
-        spec = _build_launch_spec(session, cwd=cwd, env_override=env_override, initial_prompt=initial_prompt)
+        spec = _build_launch_spec(session, cwd=cwd, env_override=env_override, initial_prompt=initial_prompt, **capture)
     elif action == "resume":
         if initial_prompt is not None:
             raise CdxError("initial_prompt is not supported for resume.")
-        spec = _build_resume_spec(session, cwd=cwd, env_override=env_override)
+        spec = _build_resume_spec(session, cwd=cwd, env_override=env_override, **capture)
     else:
         spec = _build_auth_action_spec(session, action, cwd=cwd, env_override=env_override)
     def start_child(current_spec):
@@ -1941,12 +1957,12 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
             raise error
         return {**info, "restart": restart} if restart else info
 
-    remote = _remote_claude_plan(session, action, spec, cwd, env_override, remote_base_dir)
+    remote = _remote_claude_plan(session, action, spec, cwd, env_override, remote_base_dir, automatic_handoff=automatic)
     agy_remote = None if remote else _remote_antigravity_plan(session, action, cwd, env_override, remote_base_dir)
     if remote is not None or agy_remote is not None:
         from . import remote_claude
 
-        if lifecycle_callback:
+        if lifecycle_callback and not automatic:
             lifecycle_callback("started", run_info(spec))
         if remote is not None:
             adapter = remote_claude.ClaudeAdapter(remote["conversation_id"], _get_auth_home(session),
@@ -1978,13 +1994,32 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
                 return start_child(_fallback_launch_spec_or_raise(current, error))
 
         channel_files = []
+        handoff = None
+        leases = ExitStack()
         try:
             if agy_remote is None:
-                # Claude: messages enter the live TUI through a channel; the TUI is never stopped.
+                # Messages enter the live TUI through a channel.
+                from pathlib import Path
+
+                from .claude_handoff import AutomaticHandoff, _lock, handoff_threshold
+                from .claude_status_line import HANDOFF_CONTEXT_PATH_ENV
                 from .remote_control import state_dir
-                stem = os.path.join(state_dir(remote_base_dir), f"{session['name']}@{os.getpid()}")
+
+                stem = os.path.join(state_dir(os.path.abspath(remote_base_dir)), f"{session['name']}@{os.getpid()}")
                 inbox, config = stem + ".inbox", stem + ".channel.json"
                 channel_files = [inbox, config]
+                channel_env = env_override
+                settings_args = []
+                if automatic:
+                    try:
+                        leases.enter_context(_lock(Path(stem).with_name(f"{session['name']}.handoff.lock"), nonblocking=True))
+                    except OSError:
+                        pass  # Another launch owns this profile's handoff note.
+                    else:
+                        handoff = AutomaticHandoff(remote_base_dir, session["name"], adapter.conversation_id,
+                                                   handoff_threshold(session.get("launch") or {}), stem + "." + uuid.uuid4().hex)
+                        settings_args = ["--settings", json.dumps(handoff.settings())]
+                        channel_env = {**(env_override or {}), HANDOFF_CONTEXT_PATH_ENV: str(handoff.context_path)}
                 server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_channel.py")
                 with open(config, "w", encoding="utf-8") as handle:
                     json.dump({"mcpServers": {remote_claude.CHANNEL_SERVER: {
@@ -1993,15 +2028,26 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
                 launch = dict(session.get("launch") or {})
                 launch["extra_args"] = " ".join(filter(None, [launch.get("extra_args"), shlex.join([
                     "--mcp-config", config, "--dangerously-load-development-channels",
-                    "server:" + remote_claude.CHANNEL_SERVER])]))
+                    "server:" + remote_claude.CHANNEL_SERVER, *settings_args])]))
                 channel_session = {**session, "launch": launch}
-                channel_spec = (_build_launch_spec(channel_session, cwd=cwd, env_override=env_override,
-                                                   initial_prompt=initial_prompt) if action == "launch"
-                                else _build_resume_spec(channel_session, cwd=cwd, env_override=env_override))
+                channel_options = {"cwd": cwd, "env_override": channel_env, "capture_transcript": handoff is None}
+                channel_spec = (_build_launch_spec(channel_session, initial_prompt=initial_prompt, **channel_options) if action == "launch"
+                                else _build_resume_spec(channel_session, **channel_options))
+                if automatic:
+                    spec = channel_spec
+
+                def start_channel(_resume):
+                    nonlocal child_pid
+                    child = start_child(channel_spec)
+                    if automatic and lifecycle_callback:
+                        child_pid = child.pid
+                        lifecycle_callback("started", run_info(spec))
+                    return child
+
                 returncode = remote_claude.run_channel_loop(
                     base_dir=remote_base_dir, name=session["name"], adapter=adapter,
-                    start_tui=lambda _resume: start_child(channel_spec), inbox=inbox,
-                    pane=os.environ.get("TMUX_PANE"),
+                    start_tui=start_channel, inbox=inbox,
+                    pane=pane, **({"handoff": handoff} if handoff else {}),
                 )
             else:
                 returncode = remote_claude.run_loop(
@@ -2009,12 +2055,19 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
                     remote_options=remote["options"],
                 )
         finally:
+            if handoff:
+                handoff.cleanup()
+            leases.close()
             from .agent_state import launch_state_file
             for path in [launch_state_file(remote_base_dir, session["name"], os.getpid()), *channel_files]:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
+        if handoff is not None and returncode is handoff:
+            if lifecycle_callback:
+                lifecycle_callback("finished", run_info(spec, returncode=0))
+            return {**run_info(spec, returncode=0), "handoff_note_path": handoff.note_path}
         restart = returncode if isinstance(returncode, RestartReady) else None
         if restart:
             returncode = restart.returncode

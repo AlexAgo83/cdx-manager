@@ -229,7 +229,9 @@ def _notification_provisioning_enabled(session, ctx, json_flag):
     base_dir = ctx["service"]["base_dir"]
     if alerts_default(base_dir):
         return True
-    if not ctx["stdin_is_tty"] or json_flag:
+    from ..claude_handoff import RELAUNCH_ENV
+
+    if not ctx["stdin_is_tty"] or json_flag or ctx.get("env", {}).get(RELAUNCH_ENV) == "1":
         return False
     ask = ctx.get("options", {}).get("input") or input
     try:
@@ -412,6 +414,7 @@ def handle_launch(command, ctx, initial_prompt=None, resume=False, force_json=No
             })
         raise
     restart = run_info.pop("restart", None)
+    handoff_note_path = run_info.pop("handoff_note_path", None)
     success_run_info = _attach_interactive_usage(
         session, {**run_info, "cwd": cwd}, ctx["service"]["get_launch_history"](session["name"], limit=None),
         baseline=(baseline_path, baseline),
@@ -428,13 +431,20 @@ def handle_launch(command, ctx, initial_prompt=None, resume=False, force_json=No
     })
     if not json_flag:
         ctx["out"](f"{_goodbye_line(session, success_run_info, ctx['use_color'])}\n")
-    if not restart and retro.start(session, cwd, success_run_info.get("provider_transcript_path"), env=ctx.get("env")) and not json_flag:
+    if not (restart or handoff_note_path) and retro.start(session, cwd, success_run_info.get("provider_transcript_path"), env=ctx.get("env")) and not json_flag:
         ctx["out"](f"{_dim('Session retro started; read it later with `cdx retro`', ctx['use_color'])}\n")
     if json_flag:
         extra = {"session": ctx["service"]["get_session"](session["name"]), "cwd": cwd, **project, "run_id": runtime_run_id}
         if capability:
             extra["resume"] = capability
         _write_json(ctx, _json_success("resume" if resume else "launch", message, warnings=warnings, **extra))
+    if handoff_note_path:
+        from ..claude_handoff import launch_replacement
+
+        try:
+            return launch_replacement(handoff_note_path, session["name"], cwd, ctx, project_path=project_path)
+        except OSError as error:
+            raise CdxError(f"Could not open a fresh conversation. The handoff is at {handoff_note_path}: {error}") from error
     if restart:
         from ..restart import launch_replacement
 

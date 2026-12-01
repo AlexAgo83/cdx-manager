@@ -717,6 +717,19 @@ class StatusCommandTests(CliTestBase):
         self.assertEqual(payload["error"]["code"], "unknown_session")
         self.assertIn("Run cdx configs", payload["error"]["message"])
 
+    def test_config_sets_automatic_handoff_for_claude_profiles(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        service["create_session"]("supervisor", provider="claude")
+        service["create_session"]("work")
+        for key, value in (("handoff", "on"), ("handoff-threshold", "75")):
+            self.assertEqual(main(["config", "supervisor", key, value], {**self.make_io(), "service": service}), 0)
+        self.assertTrue(service["get_session"]("supervisor")["launch"]["handoff"])
+        self.assertEqual(service["get_session"]("supervisor")["launch"]["handoff_threshold"], 75)
+        with self.assertRaisesRegex(CdxError, "whole percentage"):
+            main(["config", "supervisor", "handoff-threshold", "101"], {**self.make_io(), "service": service})
+        with self.assertRaisesRegex(CdxError, "requires a Claude profile"):
+            main(["config", "work", "handoff", "on"], {**self.make_io(), "service": service})
+
     def test_config_usage_errors_remain_unchanged(self):
         for args in (["config"], ["config", "one", "two"]):
             with self.subTest(args=args):

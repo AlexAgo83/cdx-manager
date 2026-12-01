@@ -184,24 +184,29 @@ class RestartRequest:
             return RestartReady(self.path, self.status, handoff)
 
 
-def launch_replacement(restart, name, cwd, ctx, project_path=None):
-    """Run after provider cleanup, runtime recording, and the Codex auth lock release."""
+def replacement_command(name, cwd, ctx, prompt_args, project_path=None):
     from .commands.runs import _cdx_self_command
 
+    command, package_root = _cdx_self_command()
+    env = {**ctx["env"], "CDX_HOME": os.path.abspath(ctx["service"]["base_dir"])}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (package_root, env.get("PYTHONPATH"))))
+    args = ["start", name, "--dir", cwd, *prompt_args, "--on-busy", "allow"]
+    if project_path:
+        args += ["--project", project_path]
+    return [*command, *args], env
+
+
+def launch_replacement(restart, name, cwd, ctx, project_path=None):
+    """Run after provider cleanup, runtime recording, and the Codex auth lock release."""
     path, status = restart.path, restart.status
     prompt_path = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as prompt:
             prompt_path = prompt.name
             prompt.write(f"{HANDOFF_PREFIX}\n\n{restart.handoff}")
-        command, package_root = _cdx_self_command()
-        base_dir = os.path.abspath(ctx["service"]["base_dir"])
-        env = {**ctx["env"], "CDX_HOME": base_dir}
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, (package_root, env.get("PYTHONPATH"))))
-        args = ["start", name, "--dir", cwd, "--prompt-file", prompt_path, "--on-busy", "allow"]
-        if project_path:
-            args += ["--project", project_path]
-        child = subprocess.Popen([*command, *args], env=env)
+        argv, env = replacement_command(name, cwd, ctx, ["--prompt-file", prompt_path], project_path)
+        base_dir = env["CDX_HOME"]
+        child = subprocess.Popen(argv, env=env)
         status = _save(path, status, new_pid=child.pid)
         deadline = time.monotonic() + STARTUP_TIMEOUT
         while child.poll() is None and time.monotonic() < deadline:

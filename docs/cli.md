@@ -37,6 +37,8 @@
 | `cdx send <name> [--pid PID] ([--from LABEL] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
 | `cdx restart <name> [--pid PID] [--timeout SECONDS] [--wait] [--json]` | Ask a live remote-controlled launch for a handoff, then start a fresh conversation. |
 | `cdx restart <name> --status [--json]` | Show the last restart for the session. |
+| `cdx config <name> handoff on\|off` | Toggle automatic handoff for a Claude profile. |
+| `cdx config <name> handoff-threshold 1..100` | Set a Claude profile's context threshold as a whole percentage. |
 | `cdx vision [--set SESSION\|--fallback S1,S2,...\|--clear\|--status\|--resolve] [--json]` | Assign or resolve the interactive supervisor. See [Vision](sessions-and-notifications.md#vision) for selection order and JSON output. |
 | `cdx can-resume <name> [--conversation <id>] [--json]` | Check whether a session supports native resume without launching the provider; `--conversation` checks that exact conversation and reports `resumable: false` with `conversation_not_found` instead of falling back to the most recent one |
 | `cdx sessions [--all] --json` | Interactive sessions launched through cdx that are still running (`session`, `provider`, `pid`, `cwd`, `started_at`, `conversation_id`, `profile_dir`, `transcripts_dir`, `processes`); `--all` adds idle enabled accounts so any account's directories can be resolved |
@@ -912,8 +914,8 @@ A Claude launch with remote control on loads cdx's own channel, a stdio MCP serv
 (`src/claude_channel.py`), with `--mcp-config` and
 `--dangerously-load-development-channels server:cdx`. Each `cdx send` message is
 appended to the launch's inbox and pushed into the running TUI, which shows it as
-`← cdx: ...` and answers like a typed message. The TUI is never stopped: background
-tasks, permission prompts, slash commands and `/remote-control` keep working. cdx
+`← cdx: ...` and answers like a typed message. Sending a message keeps the TUI
+running, so background tasks, permission prompts, slash commands and `/remote-control` keep working. cdx
 follows the session transcript to log `working`, `assistant` and `done` for each
 channel turn; keyboard turns are not logged. `cdx send --interrupt` sends Escape to
 the TUI's tmux pane.
@@ -956,6 +958,30 @@ JSON output puts the record in `restart`, with `state` (`waiting`,
 `relaunching`, `completed` or `failed`), `started_at`, `handoff_at`,
 `finished_at`, `old_pid`, `new_pid` and `reason`. Completion means the
 replacement's remote-control endpoint is available.
+
+### Automatic Claude handoff
+
+Enable it per profile with `cdx config supervisor handoff on`. It takes effect on
+the next interactive launch in tmux and enables the CDX channel for that launch.
+The default threshold is 60%. Use `cdx config supervisor handoff-threshold 75` to
+set another whole percentage from 1 to 100. Use `cdx config supervisor handoff off`
+to stop automatic handoffs on future launches.
+
+At or above the threshold, CDX waits for Claude to be idle and asks through
+the channel for a Markdown note covering open PRs, watched missions, pending
+operator questions and next steps. CDX waits for the writing turn to finish
+and for Claude to be idle again, with no tracked background tasks or queued
+messages. It then publishes the note at `$CDX_HOME/state/handoff/supervisor.md`
+and starts a fresh Claude conversation with a first prompt that points to it.
+The tmux pane, tmux session name, working directory and `@cdx-profile` are
+preserved. The note remains on disk for recovery.
+
+The feature needs CDX's Claude status line, Claude's idle notification hooks,
+and Claude's native conversation transcript. It leaves the conversation in
+place if evidence is missing, if the handoff is interrupted, or if the note
+does not arrive within 20 minutes. Launches with custom Claude `--settings`
+or conversation-selection flags keep their existing settings. One launch per
+profile can perform an automatic handoff at a time.
 
 ## MCP server
 

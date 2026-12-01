@@ -487,11 +487,12 @@ def confirm_dev_channel(pane, seconds=60):
     return False
 
 
-def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None):
-    """Run the TUI once and deliver every `cdx send` through the channel inbox."""
+def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None, handoff=None):
+    """Deliver `cdx send` through the channel and watch for an optional handoff."""
     log = EventLog(base_dir, name)
     path = adapter._transcript()
     offset = os.path.getsize(path) if path and os.path.exists(path) else 0
+    transcript_identity = None
     state = {}
 
     def status():
@@ -509,17 +510,41 @@ def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None):
             while True:
                 code = child.poll()
                 path = path or adapter._transcript()
-                if path and os.path.exists(path):
-                    with open(path, "rb") as handle:
-                        handle.seek(offset)
-                        chunk = handle.read()
+                transcript_complete = False
+                chunk = None
+                if path:
+                    try:
+                        with open(path, "rb") as handle:
+                            if handoff:
+                                info = os.fstat(handle.fileno())
+                                identity = (info.st_dev, info.st_ino)
+                                if info.st_size < offset or (transcript_identity and identity != transcript_identity):
+                                    handoff.cancel()
+                                    offset = 0
+                                transcript_identity = identity
+                            handle.seek(offset)
+                            chunk = handle.read()
+                    except OSError:
+                        pass
+                if chunk is not None:
                     complete = chunk[:chunk.rfind(b"\n") + 1]
                     offset += len(complete)
-                    for kind, fields in channel_events(complete.decode("utf-8", "replace").splitlines(), state):
+                    transcript_complete = len(complete) == len(chunk)
+                    lines = complete.decode("utf-8", "replace").splitlines()
+                    if handoff:
+                        handoff.track_tasks(lines)
+                    for kind, fields in channel_events(lines, state):
                         log.append(kind, source="remote", **fields)
+                        if handoff:
+                            handoff.observe(kind, fields)
                 if code is not None:
                     log.append("ended", returncode=code)
                     return code
+                if handoff and handoff.poll(turn=state.get("turn"), transcript_complete=transcript_complete,
+                                            inbox=inbox, endpoint=endpoint, log=log):
+                    _stop_tui(child)
+                    log.append("ended", returncode=0)
+                    return handoff
                 try:
                     request = endpoint.next_request(timeout=POLL_SECONDS)
                 except queue.Empty:
@@ -529,9 +554,14 @@ def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None):
                 if request["op"] == "send":
                     sender = {"from": request["from"]} if "from" in request else {}
                     log.append("queued", source="remote", prompt=request["text"], **sender)
-                    with open(inbox, "a", encoding="utf-8") as handle:
-                        handle.write(json.dumps({"text": request["text"], **sender}, ensure_ascii=False) + "\n")
+                    if handoff:
+                        handoff.send(inbox, request["text"], request.get("from"))
+                    else:
+                        with open(inbox, "a", encoding="utf-8") as handle:
+                            handle.write(json.dumps({"text": request["text"], **sender}, ensure_ascii=False) + "\n")
                 elif request["op"] == "interrupt" and pane:
+                    if handoff:
+                        handoff.observe("interrupted", {})
                     _tmux("send-keys", "-t", pane, "Escape")
     except LaunchTerminated as stop:
         if child is not None:
