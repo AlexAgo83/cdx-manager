@@ -3580,3 +3580,8 @@ class RunCapOrderingTests(CliTestBase):
         self.assertIsNone(_env_max_runs({"env": {"CDX_MAX_RUNS": "0"}}))
         self.assertIsNone(_env_max_runs({"env": {"CDX_MAX_RUNS": "-3"}}))
         self.assertEqual(_env_max_runs({"env": {"CDX_MAX_RUNS": "2"}}), 2)
+
+
+def test_signal_instruction_has_no_windows_shell_syntax():
+    # The instruction prefixes every run prompt, which crosses cmd.exe on Windows.
+    assert not set('|&<>^%"') & set(SIGNAL_INSTRUCTION)
