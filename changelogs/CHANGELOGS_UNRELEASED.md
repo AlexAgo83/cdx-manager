@@ -1,5 +1,9 @@
 # Unreleased
 
+## Run activity and stalls
+
+- Report `last_activity_at`, `stalled` and `stall_reason` in `cdx run-status --json` and `cdx runs --json` for local and SSH worker runs. Track changes in a bounded stdout tail, ignore lock-wait messages, and flag idle runs or runs exceeding three times their kind's recent successful median duration.
+
 ## Automatic session selection
 
 - Apply the same account policy, quota freshness and per-profile capacity filters to `cdx select`, provider-selected runs and automatic failover.

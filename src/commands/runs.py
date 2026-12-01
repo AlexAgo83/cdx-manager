@@ -56,6 +56,7 @@ from ..provider_runtime import (
 )
 from ..quota_provenance import quota_snapshot, trusted_available_pct
 from ..remote_run import preflight, run_remote
+from ..run_activity import read_file_tail, stall_idle_seconds
 from ..run_command import read_run_prompt, run_cdx_error_code, run_launch_payload, run_result_payload
 from ..run_failover import (
     CAPACITY_RETRY_DELAYS,
@@ -171,14 +172,9 @@ def _tail_file_lines(path, lines):
     raising. A final line that is still mid-write is returned as-is: the caller
     asked what the run is doing right now, not for a complete record.
     """
-    with open(path, "rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        size = handle.tell()
-        truncated = size > RUN_TAIL_READ_BYTES
-        handle.seek(max(0, size - RUN_TAIL_READ_BYTES))
-        text = handle.read().decode("utf-8", errors="replace")
-    found = text.splitlines()
-    if truncated and found:
+    tail, offset, _ = read_file_tail(path, RUN_TAIL_READ_BYTES)
+    found = tail.decode("utf-8", errors="replace").splitlines()
+    if offset and found:
         # The window opened mid-line, so the first entry is a fragment. Codex
         # emits very long single-line JSON events, so this is reachable, and
         # handing a caller half a line as if it were whole is worse than one
@@ -483,7 +479,10 @@ def handle_runs(rest, ctx):
         raise CdxError(RUNS_USAGE)
     since = parsed.get("since")
     _reconcile_background_runs(ctx)
-    runs = _run_registry(ctx).list(limit=parsed["limit"], since=since, running=parsed.get("running", False))
+    runs = _run_registry(ctx).list(
+        limit=parsed["limit"], since=since, running=parsed.get("running", False),
+        activity_idle_seconds=stall_idle_seconds(ctx["env"]),
+    )
     warnings = []
     if since is not None and parsed.get("limit_given"):
         warnings.append({
@@ -554,7 +553,7 @@ def handle_run_tail(rest, ctx):
 def handle_run_status(rest, ctx):
     parsed = _parse_run_id_json_args(rest, RUN_STATUS_USAGE)
     _reconcile_background_runs(ctx)
-    run = _run_registry(ctx).get(parsed["run_id"])
+    run = _run_registry(ctx).get(parsed["run_id"], activity_idle_seconds=stall_idle_seconds(ctx["env"]))
     if not run:
         _write_json(ctx, _json_failure("run-status", "run_not_found", f"Unknown run: {parsed['run_id']}"))
         return 1

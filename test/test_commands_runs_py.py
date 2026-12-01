@@ -3004,6 +3004,143 @@ class RunsCommandTests(CliTestBase):
         self.assertEqual(payload["stdout_path"], stdout_path)
         self.assertEqual(payload["status"], "running")
 
+    def test_run_activity_tracks_output_across_status_and_list(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        registry = RunRegistry(service["base_dir"])
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        now = start
+        path = pathlib.Path(self.make_temp_dir()) / "stdout.log"
+
+        def stamp(moment):
+            return moment.isoformat().replace("+00:00", "Z")
+
+        def poll(*args):
+            output = self.make_io()
+            self.assertEqual(main([*args, "--json"], self.make_run_ctx(output, service)), 0)
+            return json.loads(output["stdout"].getvalue())
+
+        def set_mtime(moment):
+            os.utime(path, (moment.timestamp(), moment.timestamp()))
+
+        with mock.patch("src.run_registry.utc_now_iso", side_effect=lambda: stamp(now)):
+            registry.start("activity", kind="assistant", session="work", provider="codex",
+                           model=None, cwd=".", artifacts={"stdout_path": str(path)})
+            self.assertIsNone(poll("run-status", "activity")["run"]["last_activity_at"])
+
+            now = start + timedelta(seconds=30)
+            path.write_bytes(b"Waiting for lock on build\nwaiting for test lock /cache/test.lock\n")
+            set_mtime(now)
+            self.assertIsNone(poll("run-status", "activity")["run"]["last_activity_at"])
+
+            first_activity = now + timedelta(seconds=10)
+            now = first_activity + timedelta(seconds=10)
+            with path.open("ab") as log:
+                log.write(b"first change\n")
+            set_mtime(first_activity)
+            row = poll("runs", "--running")["runs"][0]
+            self.assertEqual(row["last_activity_at"], stamp(first_activity))
+            self.assertFalse(row["stalled"])
+            self.assertNotIn("_output_activity", row)
+
+            now = first_activity + timedelta(minutes=15)
+            set_mtime(now)
+            row = poll("run-status", "activity")["run"]
+            self.assertEqual(row["last_activity_at"], stamp(first_activity))
+            self.assertFalse(row["stalled"])
+
+            now += timedelta(seconds=1)
+            with path.open("ab") as log:
+                # Move all useful output outside the 100 kB tail window.
+                log.write(b"Waiting for test lock /cache/test.lock: 10.0s\n" * 2500)
+            set_mtime(now)
+            row = poll("runs")["runs"][0]
+            self.assertEqual(row["last_activity_at"], stamp(first_activity))
+            self.assertTrue(row["stalled"])
+            self.assertEqual(row["stall_reason"], "no_activity")
+
+            now += timedelta(seconds=1)
+            with path.open("ab") as log:
+                log.write(b"second change\n")
+            set_mtime(now)
+            row = poll("run-status", "activity")["run"]
+            self.assertEqual(row["last_activity_at"], stamp(now))
+            self.assertFalse(row["stalled"])
+            self.assertIsNone(row["stall_reason"])
+
+            same_mtime = now
+            now += timedelta(seconds=1)
+            with path.open("r+b") as log:
+                log.seek(-len(b"second change\n"), os.SEEK_END)
+                log.write(b"edited change\n")
+            set_mtime(same_mtime)
+            row = poll("run-status", "activity")["run"]
+            self.assertEqual(row["last_activity_at"], stamp(now))
+
+    def test_run_activity_stalls_after_configured_idle_time_without_output(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        registry = RunRegistry(service["base_dir"])
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with mock.patch("src.run_registry.utc_now_iso", return_value=start.isoformat()):
+            registry.start("silent", kind="assistant", session="work", provider="codex", model=None, cwd=".")
+
+        after = start + timedelta(seconds=61)
+        for value, expected in (("60", True), ("nan", False), ("0", False)):
+            with self.subTest(value=value), mock.patch("src.run_registry.utc_now_iso", return_value=after.isoformat()):
+                output = self.make_io()
+                ctx = self.make_run_ctx(output, service, env={**os.environ, "CDX_RUN_STALL_IDLE_SECONDS": value})
+                self.assertEqual(main(["run-status", "silent", "--json"], ctx), 0)
+                row = json.loads(output["stdout"].getvalue())["run"]
+                self.assertIsNone(row["last_activity_at"])
+                self.assertEqual(row["stalled"], expected)
+                self.assertEqual(row["stall_reason"], "no_activity" if expected else None)
+
+    def test_run_activity_uses_recent_successful_median_for_its_kind(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        registry = RunRegistry(service["base_dir"])
+        start = datetime(2026, 1, 4, tzinfo=timezone.utc)
+        path = pathlib.Path(self.make_temp_dir()) / "stdout.log"
+
+        def begin(run_id, kind, when, **kwargs):
+            with mock.patch("src.run_registry.utc_now_iso", return_value=when.isoformat()):
+                registry.start(run_id, kind=kind, session="work", provider="codex", model=None, cwd=".", **kwargs)
+
+        def finish(run_id, status, when):
+            with mock.patch("src.run_registry.utc_now_iso", return_value=when.isoformat()):
+                registry.finish(run_id, status=status)
+
+        for name, kind, duration, age, status in (
+            ("short", "code-review", 10, 1, "succeeded"),
+            ("middle", "code-review", 20, 1, "succeeded"),
+            ("long", "code-review", 200, 1, "succeeded"),
+            ("old", "code-review", 1, 4, "succeeded"),
+            ("failed", "code-review", 1, 1, "failed"),
+            ("different-kind", "assistant", 1, 1, "succeeded"),
+        ):
+            ended = start - timedelta(days=age)
+            begin(name, kind, ended - timedelta(seconds=duration))
+            finish(name, status, ended)
+
+        begin("active", "code-review", start, artifacts={"stdout_path": str(path)})
+        path.write_bytes(b"Reviewing changes\n")
+        for elapsed, expected in ((60, None), (61, "duration_exceeded")):
+            now = start + timedelta(seconds=elapsed)
+            os.utime(path, (now.timestamp(), now.timestamp()))
+            output = self.make_io()
+            with mock.patch("src.run_registry.utc_now_iso", return_value=now.isoformat()):
+                self.assertEqual(main(["runs", "--limit", "1", "--json"], self.make_run_ctx(output, service)), 0)
+            row = json.loads(output["stdout"].getvalue())["runs"][0]
+            self.assertEqual(row["stall_reason"], expected)
+            self.assertEqual(row["stalled"], expected is not None)
+
+        finish("active", "succeeded", now)
+        output = self.make_io()
+        with mock.patch("src.run_registry.utc_now_iso", return_value=(now + timedelta(days=1)).isoformat()):
+            self.assertEqual(main(["run-status", "active", "--json"], self.make_run_ctx(output, service)), 0)
+        row = json.loads(output["stdout"].getvalue())["run"]
+        self.assertIsNotNone(row["last_activity_at"])
+        self.assertFalse(row["stalled"])
+        self.assertIsNone(row["stall_reason"])
+
     def test_run_tail_survives_undecodable_output(self):
         service = create_session_service({"base_dir": self.make_temp_dir()})
         run_id, _ = self._finished_run_with_output(service, b"before\n\xff\xfe bad bytes\nafter\n")

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from .errors import CdxError
 from .fs_utils import atomic_write
 from .quota_provenance import DEFAULT_RUN_COST, _observation_time, measured_run_cost
+from .run_activity import observe_output, recent_median_durations, stall_reason
 from .run_usage import _parse_json_records, coerce_usage
 from .session_helpers import _process_is_running
 
@@ -469,7 +470,7 @@ class RunRegistry:
             return run
         return None
 
-    def list(self, limit=20, since=None, running=False):
+    def list(self, limit=20, since=None, running=False, *, activity_idle_seconds=None):
         """Recent runs, newest first.
 
         `since` selects every run that *completed* strictly after that moment
@@ -480,30 +481,47 @@ class RunRegistry:
         and are excluded — they will be returned by a later call, once they
         have actually completed.
         """
-        with _registry_lock(self.path):
-            data = _read_registry(self.path)
-            changed = _refresh_stale_runs(data)
-            if changed:
-                _write_registry(self.path, data)
-        runs = data["runs"]
-        if running:
-            # Every in-flight run, uncapped: a caller counting live runs against
-            # a cap must not be handed a truncated count.
-            return [run for run in runs if run.get("status") == "running"]
-        if since is not None:
-            return [run for run in runs if _completed_after(run, since)]
-        return runs if limit is None else runs[: max(0, int(limit or 20))]
+        def select(runs):
+            if running:
+                # Every in-flight run, uncapped, for callers checking capacity.
+                return [run for run in runs if run.get("status") == "running"]
+            if since is not None:
+                return [run for run in runs if _completed_after(run, since)]
+            return runs if limit is None else runs[: max(0, int(limit or 20))]
 
-    def get(self, run_id):
+        return self._read_runs(select, activity_idle_seconds)
+
+    def get(self, run_id, *, activity_idle_seconds=None):
+        def select(runs):
+            return [run for run in runs if run.get("run_id") == run_id][:1]
+
+        runs = self._read_runs(select, activity_idle_seconds)
+        return runs[0] if runs else None
+
+    def _read_runs(self, select, activity_idle_seconds):
         with _registry_lock(self.path):
             data = _read_registry(self.path)
             changed = _refresh_stale_runs(data)
+            runs = select(data["runs"])
+            public = []
+            if activity_idle_seconds is not None:
+                now = _observation_time(utc_now_iso())
+                medians = recent_median_durations(data["runs"], now)
+            for run in runs:
+                row = dict(run)
+                previous = row.pop("_output_activity", None)
+                if activity_idle_seconds is not None:
+                    activity = observe_output(run, now)
+                    if activity != (previous or {}):
+                        run["_output_activity"] = activity
+                        changed = True
+                    last_activity = activity.get("last_activity_at")
+                    reason = stall_reason(run, last_activity, now, activity_idle_seconds, medians)
+                    row.update(last_activity_at=last_activity, stalled=reason is not None, stall_reason=reason)
+                public.append(row)
             if changed:
                 _write_registry(self.path, data)
-        for run in data["runs"]:
-            if run.get("run_id") == run_id:
-                return run
-        return None
+        return public
 
 
 def read_text_file(path, limit=120000):
