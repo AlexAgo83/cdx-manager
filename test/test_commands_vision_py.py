@@ -38,6 +38,7 @@ class VisionCommandTests(CliTestBase):
         remaining = self.remaining.get(name)
         return {
             "remaining_5h_pct": remaining,
+            "quota_fresh": remaining is not None,
             "quota_windows": {
                 "5h": {"availability": "measured" if remaining is not None else "unavailable"},
                 "weekly": {"availability": "unavailable"},
@@ -154,13 +155,13 @@ class VisionCommandTests(CliTestBase):
         self.assertEqual(result["target"], "backup")
         self.assertEqual(result["candidates"][0]["reason"], "out_of_usage")
 
-    def test_resolve_ignores_stale_or_reset_quota(self):
+    def test_resolve_treats_the_entire_row_as_unknown_if_one_window_is_stale(self):
         self.configure()
         self.live.add("primary")
         depleted = {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 0,
-            "reset_week_at_iso": "2000-01-01T00:00:00+00:00",
+            "quota_fresh": False,
             "quota_windows": {
                 "5h": {"availability": "stale"},
                 "weekly": {"availability": "measured"},

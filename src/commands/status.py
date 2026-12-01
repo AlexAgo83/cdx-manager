@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime
 
 from ..claude_refresh import _refresh_claude_sessions
@@ -53,8 +54,9 @@ from ..provider_runtime import (
     _has_local_claude_auth,
     _probe_provider_auth_status,
 )
-from ..quota_provenance import mark_quota_unavailable
+from ..quota_provenance import QUOTA_PROBE_TIMEOUT_SECONDS, mark_quota_unavailable, quota_freshness_seconds
 from ..rtk_savings import rtk_saved
+from ..run_registry import _registry_lock
 from ..run_usage import (
     TOKEN_USAGE_KEYS,
     cache_hit_ratio,
@@ -925,6 +927,65 @@ def handle_last(rest, ctx):
         ctx["out"](f"{_info(message, ctx['use_color'])}\n")
     return handle_launch(session["name"], ctx, on_busy="ask")
 
+def _collect_status_rows(service, name, **options):
+    if name is not None:
+        return [service["get_status_row"](name, **options)]
+    return service["get_status_rows"](**options)
+
+
+def _fresh_status_rows(ctx, name, progress_callback, timeout):
+    service = ctx["service"]
+
+    def read_rows():
+        return _collect_status_rows(service, name, cache_only=True)
+
+    def needs_probe(row):
+        return (
+            row["quota_fresh"] is False
+            and row["enabled"]
+            and row["auth_status"] != "logged_out"
+            and row["provider"] in ("claude", "codex")
+        )
+
+    rows = read_rows()
+    if not any(map(needs_probe, rows)):
+        return rows, []
+
+    path = os.path.join(service["base_dir"], "state", "quota-refresh")
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_registry_lock(path, timeout_seconds=0, label="quota refresh"))
+        except CdxError as error:
+            if error.exit_code != 75:
+                raise
+            try:
+                stack.enter_context(_registry_lock(path, timeout_seconds=60, label="quota refresh"))
+            except CdxError as error:
+                if error.exit_code != 75:
+                    raise
+            # A caller that waited shares the previous attempt, even if its probe failed.
+            return read_rows(), []
+
+        rows = read_rows()
+        stale = [row for row in rows if needs_probe(row)]
+        if not stale:
+            return rows, []
+        timeout = min(QUOTA_PROBE_TIMEOUT_SECONDS, timeout) if timeout is not None else QUOTA_PROBE_TIMEOUT_SECONDS
+        claude_names = {row["session_name"] for row in stale if row["provider"] == "claude"}
+        codex_names = {row["session_name"] for row in stale if row["provider"] == "codex"}
+        errors = []
+        if claude_names:
+            errors = _refresh_claude_sessions(
+                service, ctx.get("refresh_fn"), target_names=claude_names, force=True, probe_timeout_seconds=timeout,
+            )["errors"]
+        options = dict(progress_callback=progress_callback, status_timeout_seconds=timeout)
+        if name is None:
+            options.update(force_refresh=True, refresh_names=codex_names)
+        else:
+            options.update(force_refresh=name in codex_names, cache_only=name not in codex_names)
+        return _collect_status_rows(service, name, **options), errors
+
+
 def handle_status(rest, ctx):
     parsed = _parse_flag_args(rest, {
         "--json": {"key": "json", "type": "bool", "default": False},
@@ -932,106 +993,70 @@ def handle_status(rest, ctx):
         "-s": {"key": "small", "type": "bool", "default": False},
         "--refresh": {"key": "refresh", "type": "bool", "default": False},
         "--cached": {"key": "cached", "type": "bool", "default": False},
+        "--fresh": {"key": "fresh", "type": "bool", "default": False},
         "--timeout": {"key": "timeout", "type": "str", "default": None, "transform": lambda value: _parse_timeout_seconds(value, STATUS_USAGE)},
     }, STATUS_USAGE, positionals_key="args", max_positionals=1)
-    if parsed["json"] and parsed["small"]:
-        raise CdxError(STATUS_USAGE)
-    if parsed["refresh"] and parsed["cached"]:
-        raise CdxError(STATUS_USAGE)
     args = parsed["args"]
-    if len(args) == 1 and parsed["small"]:
+    name = args[0] if args else None
+    if parsed["small"] and (parsed["json"] or name is not None):
+        raise CdxError(STATUS_USAGE)
+    if sum(parsed[key] for key in ("refresh", "cached", "fresh")) > 1:
         raise CdxError(STATUS_USAGE)
 
-    holder = read_vision_state(ctx["service"]["base_dir"])["holder"]
-    auth_refresh = (
-        {"errors": []}
-        if parsed["cached"]
-        else _refresh_claude_auth_states(
-            ctx["service"],
-            target_names=args if len(args) == 1 else None,
-            spawn_sync=ctx.get("spawn_sync"),
-            env_override=ctx.get("env"),
+    service = ctx["service"]
+    holder = read_vision_state(service["base_dir"])["holder"]
+    limit = service.get("quota_freshness_seconds", quota_freshness_seconds(ctx.get("env")))
+    progress = None if parsed["json"] else _make_status_progress(ctx)
+    auth_errors = []
+    if parsed["fresh"]:
+        rows, refresh_errors = _fresh_status_rows(ctx, name, progress, parsed["timeout"])
+    else:
+        refresh_errors = []
+        if not parsed["cached"]:
+            auth_refresh = _refresh_claude_auth_states(
+                service, target_names=args, spawn_sync=ctx.get("spawn_sync"), env_override=ctx.get("env"),
+            )
+            auth_errors = auth_refresh.get("errors", [])
+            refresh_errors = _refresh_claude_sessions(
+                service, ctx.get("refresh_fn"), target_names=args, force=parsed["refresh"],
+                already_auth_refreshed=auth_refresh.get("probed"),
+            ).get("errors", [])
+        rows = _collect_status_rows(
+            service, name, progress_callback=progress, force_refresh=parsed["refresh"],
+            cache_only=parsed["cached"], status_timeout_seconds=parsed["timeout"],
         )
-    )
-    warnings = [
-        {
-            "code": "claude_auth_probe_failed",
-            "session": item.get("session") or "unknown",
-            "message": item.get("error") or "unknown error",
-        }
-        for item in auth_refresh.get("errors", [])
-    ]
-    refresh_result = (
-        {"errors": []}
-        if parsed["cached"]
-        else _refresh_claude_sessions(
-            ctx["service"],
-            ctx.get("refresh_fn"),
-            target_names=args if len(args) == 1 else None,
-            force=parsed["refresh"],
-            already_auth_refreshed=auth_refresh.get("probed"),
-        )
-    )
-    refresh_errors = [
-        {
-            "session": item.get("session"),
-            "error": str(item.get("error")),
-        }
-        for item in refresh_result.get("errors", [])
-    ]
-    quota_errors = {item["session"]: item.get("reason") or "quota_read_failed" for item in refresh_result.get("errors", [])}
-    quota_errors.update({item["session"]: "auth_probe_failed" for item in auth_refresh.get("errors", [])})
-    status_progress = None if parsed["json"] else _make_status_progress(ctx)
-    if len(args) == 1:
-        row = ctx["service"]["get_status_row"](
-            args[0],
-            progress_callback=status_progress,
-            force_refresh=parsed["refresh"],
-            cache_only=parsed["cached"],
-            status_timeout_seconds=parsed["timeout"],
-        )
-        if row.get("session_name") in quota_errors:
-            mark_quota_unavailable(row, quota_errors[row["session_name"]])
-        output_warnings = [
-            *warnings,
-            *_refresh_warning_payloads(refresh_errors, [row]),
-            *_update_notice_warnings(ctx),
-        ]
-        if parsed["json"]:
-            _write_json(ctx, _json_success("status", f"Collected status for {args[0]}", warnings=output_warnings, session=row, vision=holder))
-            return 0
-        ctx["out"](f"{_format_status_detail(row, use_color=ctx['use_color'])}\n")
-        if holder:
-            ctx["out"](f"Vision: {holder}\n")
-        _write_refresh_warnings(refresh_errors, ctx, rows=[row])
-        _write_update_notice(ctx)
-        write_hint(ctx)
-        return 0
 
-    rows = ctx["service"]["get_status_rows"](
-        progress_callback=status_progress,
-        force_refresh=parsed["refresh"],
-        cache_only=parsed["cached"],
-        status_timeout_seconds=parsed["timeout"],
-    )
+    quota_errors = {item["session"]: item.get("reason") or "quota_read_failed" for item in refresh_errors}
+    quota_errors.update({item["session"]: "auth_probe_failed" for item in auth_errors})
     for row in rows:
         if row.get("session_name") in quota_errors:
-            mark_quota_unavailable(row, quota_errors[row["session_name"]])
-    output_warnings = [
-        *warnings,
-        *_refresh_warning_payloads(refresh_errors, rows),
-        *_update_notice_warnings(ctx),
-    ]
+            mark_quota_unavailable(row, quota_errors[row["session_name"]], limit)
+    refresh_errors = [{"session": item.get("session"), "error": str(item.get("error"))} for item in refresh_errors]
     if parsed["json"]:
-        _write_json(ctx, _json_success("status", "Collected session status rows", warnings=output_warnings, rows=rows, vision=holder))
+        warnings = [
+            *({
+                "code": "claude_auth_probe_failed",
+                "session": item.get("session") or "unknown",
+                "message": item.get("error") or "unknown error",
+            } for item in auth_errors),
+            *_refresh_warning_payloads(refresh_errors, rows),
+            *_update_notice_warnings(ctx),
+        ]
+        message = f"Collected status for {name}" if name is not None else "Collected session status rows"
+        data = {"session": rows[0]} if name is not None else {"rows": rows}
+        _write_json(ctx, _json_success("status", message, warnings=warnings, vision=holder, quota_freshness_seconds=limit, **data))
         return 0
-    ctx["out"](f"{_format_status_rows(rows, use_color=ctx['use_color'], small=parsed['small'])}\n")
+    if name is not None:
+        ctx["out"](f"{_format_status_detail(rows[0], use_color=ctx['use_color'])}\n")
+    else:
+        ctx["out"](f"{_format_status_rows(rows, use_color=ctx['use_color'], small=parsed['small'])}\n")
     if holder:
         ctx["out"](f"Vision: {holder}\n")
     _write_refresh_warnings(refresh_errors, ctx, rows=rows)
     _write_update_notice(ctx)
     write_hint(ctx)
     return 0
+
 
 def _refresh_claude_auth_states(service, target_names=None, spawn_sync=None, env_override=None):
     target_names = set(target_names or [])

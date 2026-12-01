@@ -13,7 +13,7 @@ from .claude_credentials import claude_auth_type, setup_token_days_left
 from .claude_usage import _decode_jwt_claims
 from .config import PROVIDER_CLAUDE, PROVIDER_CODEX, get_cdx_home
 from .errors import CdxError
-from .quota_provenance import quota_windows
+from .quota_provenance import QUOTA_PROBE_TIMEOUT_SECONDS, quota_freshness_seconds, quota_windows, set_quota_freshness
 from .session_helpers import (
     _get_global_codex_home,
     _get_session_auth_home,
@@ -133,11 +133,11 @@ def _row_reasoning_effort(session):
     )
 
 def _normalize_pct_value(value):
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         return max(0, min(100, round(float(value))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 def _normalize_status_payload(payload=None):
@@ -242,8 +242,8 @@ def _merge_status_payload(current, candidate):
         return current
 
     merged = dict(current)
-    merged["quota_windows"] = dict(current.get("quota_windows") or quota_windows(current, "unknown"))
-    candidate_windows = candidate.get("quota_windows") or quota_windows(candidate, "unknown")
+    merged["quota_windows"] = dict(current.get("quota_windows") or quota_windows(current, "unknown", limit=float("inf")))
+    candidate_windows = quota_windows(candidate, "unknown", limit=float("inf"))
     for name, field in (("5h", "remaining_5h_pct"), ("weekly", "remaining_week_pct")):
         if current.get(field) is None and candidate.get(field) is not None:
             merged["quota_windows"][name] = candidate_windows[name]
@@ -342,7 +342,7 @@ def record_status(store, name, payload):
 def _fetch_codex_status(codex_status_fetcher, custom_codex_status_fetcher, default_status_timeout_seconds, session, timeout_seconds=None):
     if custom_codex_status_fetcher:
         return custom_codex_status_fetcher(session)
-    timeout = timeout_seconds or default_status_timeout_seconds
+    timeout = min(QUOTA_PROBE_TIMEOUT_SECONDS, timeout_seconds or default_status_timeout_seconds)
     return codex_status_fetcher(session, timeout=timeout, diagnostic=True)
 
 def session_paths(session):
@@ -364,7 +364,8 @@ def session_paths(session):
     }
 
 
-def _status_row_from_session(store, s):
+def _status_row_from_session(store, s, limit=None):
+    limit = quota_freshness_seconds() if limit is None else limit
     status = s.get("lastStatus")
     antigravity = None
     if s["provider"] == "antigravity":
@@ -427,7 +428,15 @@ def _status_row_from_session(store, s):
         reason = "profile_disabled"
     elif row["auth_status"] == "logged_out":
         reason = "login_required"
-    row["quota_windows"] = quota_windows(row_status, s["provider"], reason=reason)
+    now = datetime.now(timezone.utc)
+    evidence_status = {
+        **(row_status or {}),
+        "updated_at": (row_status or {}).get("updated_at") or row["updated_at"],
+        "remaining_5h_pct": row["remaining_5h_pct"],
+        "remaining_week_pct": row["remaining_week_pct"],
+    }
+    row["quota_windows"] = quota_windows(evidence_status, s["provider"], reason=reason, now=now, limit=limit)
+    set_quota_freshness(row, limit, now=now)
     row["runs_out_at_iso"] = _runs_out(row)
     return row
 
@@ -481,8 +490,7 @@ def _resolve_session_status(store, base_dir, env, fetch_codex_status, session,
         if live_status and live_status.get("_quota_error"):
             session["_quota_error"] = live_status["_quota_error"]
         elif live_status:
-            record_status(store, session["name"], live_status)
-            return live_status
+            return record_status(store, session["name"], live_status)["lastStatus"]
         else:
             session["_quota_error"] = "quota_read_failed"
 
@@ -611,21 +619,25 @@ def get_status_row(store, base_dir, env, fetch_codex_status, name,
             "event": "status_finished",
             "row_count": 1,
         })
-    return _status_row_from_session(store, resolved)
+    return _status_row_from_session(store, resolved, quota_freshness_seconds(env))
 
 def get_status_rows(store, base_dir, env, fetch_codex_status, progress_callback=None,
     force_refresh=False,
     cache_ttl_seconds=STATUS_CACHE_TTL_SECONDS,
     cache_only=False,
-    status_timeout_seconds=None,):
+    status_timeout_seconds=None,
+    refresh_names=None,):
     sessions = list_sessions(store)
+
+    def cache_only_for(s):
+        return cache_only or (refresh_names is not None and s["name"] not in refresh_names)
 
     cache_hits = {
         s["name"]: _status_cache_hit(
             s,
             force_refresh=force_refresh,
             cache_ttl_seconds=cache_ttl_seconds,
-            cache_only=cache_only,
+            cache_only=cache_only_for(s),
         )
         for s in sessions
     }
@@ -658,7 +670,7 @@ def get_status_rows(store, base_dir, env, fetch_codex_status, progress_callback=
                     s,
                     force_refresh=force_refresh,
                     cache_ttl_seconds=cache_ttl_seconds,
-                    cache_only=cache_only,
+                    cache_only=cache_only_for(s),
                     status_timeout_seconds=status_timeout_seconds,
                 )] = s
             for future in as_completed(futures):
@@ -691,9 +703,8 @@ def get_status_rows(store, base_dir, env, fetch_codex_status, progress_callback=
     disabled.sort(key=lambda s: s["name"])
     resolved = enabled + disabled
 
-    rows = []
-    for s in resolved:
-        rows.append(_status_row_from_session(store, s))
+    limit = quota_freshness_seconds(env)
+    rows = [_status_row_from_session(store, s, limit) for s in resolved]
     if progress_callback:
         progress_callback({
             "event": "status_finished",

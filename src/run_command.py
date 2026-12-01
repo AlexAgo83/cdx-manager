@@ -4,6 +4,7 @@ import sys
 from .cli_args import ARG_CODE_INVALID_VALUE
 from .errors import CdxArgumentError, CdxError
 from .provider_runtime import headless_permission_disables_network
+from .quota_provenance import trusted_available_pct
 from .run_registry import final_message
 from .run_usage import cost_fields, empty_usage, estimate_cost, extract_run_observation
 
@@ -127,15 +128,12 @@ def run_warnings(parsed, session, selection_row=None):
     looks fine and quietly did less than it was asked to.
     """
     warnings = []
-    if selection_row is not None and selection_row.get("available_pct") is None:
-        # Auto-selection ranked this session without ever having seen its
-        # status. That is not "low availability" — it is no information, and on
-        # a freshly imported or long-idle set of sessions it is the normal case.
+    if selection_row is not None and trusted_available_pct(selection_row) is None:
         warnings.append({
             "code": "session_selected_without_status",
             "message": (
                 f"Session {selection_row.get('session_name')!r} was auto-selected without any "
-                "recorded availability; the choice was made on missing status data. "
+                "current quota evidence. "
                 "Pass --refresh to fetch status before selecting."
             ),
             "session": selection_row.get("session_name"),

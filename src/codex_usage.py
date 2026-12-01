@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from .quota_probe import probe_process
 from .quota_provenance import quota_windows
 from .status_source import _is_zero_credit_balance
 
@@ -171,9 +172,8 @@ def _reader_thread(stream, output):
 
 
 def _read_response(output, request_id, timeout):
-    deadline = datetime.now().timestamp() + timeout
-    while datetime.now().timestamp() < deadline:
-        remaining = max(0.01, deadline - datetime.now().timestamp())
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
             line = output.get(timeout=remaining)
         except queue.Empty:
@@ -243,7 +243,7 @@ def _probe_codex_rate_limit_diagnostic(session, auth_home, timeout=5, popen_fact
 
 
 @contextlib.contextmanager
-def codex_app_server(auth_home, timeout=5, popen_factory=None, env=None):
+def codex_app_server(auth_home, timeout=5, popen_factory=None, env=None, *, total_timeout=False):
     """A fresh stdio `codex app-server` for this home, as `request(method, params)`.
 
     Each call returns the matching response, or None after `timeout` seconds.
@@ -253,35 +253,29 @@ def codex_app_server(auth_home, timeout=5, popen_factory=None, env=None):
     output = queue.Queue()
     # Resolved like a launch, so an npm `codex.cmd` shim is found on Windows.
     command = "codex" if popen_factory else shutil.which("codex", path=env.get("PATH")) or "codex"
-    process = (popen_factory or subprocess.Popen)(
+    deadline = time.monotonic() + timeout if total_timeout else None
+    with probe_process(
         [command, "app-server", "--listen", "stdio://"],
+        popen_factory=popen_factory,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
         text=True, encoding="utf-8", errors="replace",
         bufsize=1,
-    )
-    next_id = iter(range(1, 1 << 30))
+    ) as process:
+        next_id = iter(range(1, 1 << 30))
 
-    def request(method, params):
-        request_id = next(next_id)
-        _write_json_line(process, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        return _read_response(output, request_id, timeout)
+        def request(method, params):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            request_id = next(next_id)
+            _write_json_line(process, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+            return _read_response(output, request_id, timeout if deadline is None else deadline - time.monotonic())
 
-    try:
         thread = threading.Thread(target=_reader_thread, args=(process.stdout, output), daemon=True)
         thread.start()
         yield request
-    finally:
-        try:
-            process.terminate()
-            process.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                process.kill()
-            except OSError:
-                pass
 
 
 def codex_initialize_params():
@@ -293,7 +287,7 @@ def codex_initialize_params():
 
 def _request_codex_app_server(auth_home, method, params, failure_reason, timeout=5, popen_factory=None):
     try:
-        with codex_app_server(auth_home, timeout=timeout, popen_factory=popen_factory) as request:
+        with codex_app_server(auth_home, timeout=timeout, popen_factory=popen_factory, total_timeout=True) as request:
             initialized = request("initialize", codex_initialize_params())
             if not initialized or initialized.get("error"):
                 return {

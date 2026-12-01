@@ -2,7 +2,7 @@ import inspect
 import threading
 from datetime import datetime, timezone
 
-from .claude_usage import ClaudeAuthInvalidError, refresh_claude_session_status
+from .claude_usage import ClaudeAuthInvalidError, bounded_claude_quota_probe, refresh_claude_session_status
 from .config import PROVIDER_CLAUDE
 from .errors import CdxError
 
@@ -30,8 +30,9 @@ def _is_stale(session, now=None, ttl_seconds=CLAUDE_REFRESH_TTL_SECONDS):
     return (now - updated_at.astimezone(now.tzinfo)).total_seconds() >= ttl_seconds
 
 
-def _refresh_claude_sessions(service, refresh_fn=None, target_names=None, force=False, ttl_seconds=CLAUDE_REFRESH_TTL_SECONDS, already_auth_refreshed=None):
+def _refresh_claude_sessions(service, refresh_fn=None, target_names=None, force=False, ttl_seconds=CLAUDE_REFRESH_TTL_SECONDS, already_auth_refreshed=None, probe_timeout_seconds=None):
     refresh_fn = refresh_fn or refresh_claude_session_status
+    bounded_probe = probe_timeout_seconds is not None and refresh_fn is refresh_claude_session_status
     already_auth_refreshed = already_auth_refreshed or set()
     target_names = set(target_names or [])
     sessions = service["list_sessions"]()
@@ -61,7 +62,9 @@ def _refresh_claude_sessions(service, refresh_fn=None, target_names=None, force=
             # credentials from disk. Skip re-running it - but only when
             # refresh_fn is the real default, since a caller-injected
             # refresh_fn (tests, mocks) may not accept auth_refresher.
-            if refresh_fn is refresh_claude_session_status and s["name"] in already_auth_refreshed:
+            if bounded_probe:
+                usage = bounded_claude_quota_probe(s, timeout=probe_timeout_seconds)
+            elif refresh_fn is refresh_claude_session_status and s["name"] in already_auth_refreshed:
                 usage = refresh_fn(s, auth_refresher=lambda _auth_home: None, diagnostic=True)
             elif refresh_fn is refresh_claude_session_status:
                 usage = refresh_fn(s, diagnostic=True)
@@ -84,7 +87,7 @@ def _refresh_claude_sessions(service, refresh_fn=None, target_names=None, force=
         threads.append(t)
         t.start()
     for t in threads:
-        t.join(timeout=10)
+        t.join(timeout=None if bounded_probe else 10)
 
     # A worker that outlived its join can still insert into results/errors;
     # snapshot both so late writes can't mutate what we iterate.

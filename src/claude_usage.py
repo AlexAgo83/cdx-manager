@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -15,7 +17,8 @@ except ImportError:  # pragma: no cover - Windows
 
 from .claude_credentials import read_keychain_credentials
 from .errors import CdxError
-from .quota_provenance import quota_windows
+from .quota_probe import probe_process
+from .quota_provenance import QUOTA_PROBE_TIMEOUT_SECONDS, quota_windows
 
 MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -398,3 +401,39 @@ def refresh_claude_session_status(session, auth_refresher=None, diagnostic=False
         return {"_quota_error": "login_expired"} if diagnostic else None
     status = fetch_claude_rate_limit_headers(creds["accessToken"])
     return status or ({"_quota_error": "quota_read_failed"} if diagnostic else None)
+
+
+def bounded_claude_quota_probe(session, timeout=QUOTA_PROBE_TIMEOUT_SECONDS):
+    # Bound the CLI credential preflight and HTTP request together, including
+    # DNS resolution and any child holding the preflight's output pipes.
+    command = [
+        sys.executable, "-I", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        f"from {__package__}.claude_usage import _write_quota_probe_result; "
+        "_write_quota_probe_result(sys.argv[2])",
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        session.get("authHome") or "",
+    ]
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryFile() as output:
+        try:
+            with probe_process(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL) as process:
+                exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if exit_code == 0:
+                output.seek(0)
+                return json.load(output)
+        except subprocess.TimeoutExpired:
+            return {"_quota_error": "probe_timeout"}
+        except (OSError, ValueError):
+            pass
+    return {"_quota_error": "quota_read_failed"}
+
+
+def _write_quota_probe_result(auth_home):
+    try:
+        result = refresh_claude_session_status({"authHome": auth_home}, diagnostic=True)
+    except ClaudeAuthInvalidError:
+        result = {"_quota_error": "login_expired"}
+    except CdxError:
+        result = {"_quota_error": "quota_read_failed"}
+    json.dump(result, sys.stdout)

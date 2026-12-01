@@ -24,7 +24,7 @@ def disable_update_checks(monkeypatch):
 def test_status_json_preserves_profile_observation_ages(tmp_path):
     service = create_session_service({"base_dir": str(tmp_path)})
     now = datetime.now(timezone.utc)
-    for name, age in (("fresh", 10), ("old", 301)):
+    for name, age in (("fresh", 10), ("old", 721)):
         service["create_session"](name, "codex")
         service["record_status"](name, {
             "remaining_5h_pct": 75,
@@ -34,7 +34,13 @@ def test_status_json_preserves_profile_observation_ages(tmp_path):
         })
     stdout = io.StringIO()
     assert main(["status", "--cached", "--json"], {"service": service, "stdout": stdout, "stderr": io.StringIO()}) == 0
-    rows = {row["session_name"]: row for row in json.loads(stdout.getvalue())["rows"]}
+    payload = json.loads(stdout.getvalue())
+    assert payload["quota_freshness_seconds"] == 600
+    rows = {row["session_name"]: row for row in payload["rows"]}
+    assert rows["fresh"]["quota_fresh"] is True
+    assert "quota_reason" not in rows["fresh"]
+    assert rows["old"]["quota_fresh"] is False
+    assert rows["old"]["quota_reason"] == "5h measurement is 12 min old"
     for name, availability in (("fresh", "measured"), ("old", "stale")):
         row = rows[name]
         assert row["quota_windows"]["5h"] == {
@@ -172,9 +178,62 @@ def test_shared_unattributed_artifact_does_not_date_another_profile(tmp_path):
     assert row["quota_windows"]["5h"]["observed_at"] is None
 
 
-@pytest.mark.parametrize("provider,threshold", [("codex", 300), ("claude", 600)])
-def test_freshness_threshold_includes_boundary(provider, threshold):
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_freshness_threshold_includes_boundary(provider):
     now = datetime.now(timezone.utc)
-    for seconds, expected in ((threshold - 1, "measured"), (threshold, "stale")):
+    for seconds, expected in ((599, "measured"), (600, "stale")):
         status = {"remaining_5h_pct": 0, "updated_at": (now - timedelta(seconds=seconds)).isoformat()}
         assert quota_windows(status, provider, now=now)["5h"]["availability"] == expected
+
+
+class QuotaClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 11, 6, 10, 0, tzinfo=timezone.utc)
+        return value.astimezone(tz) if tz else value.astimezone().replace(tzinfo=None)
+
+
+@pytest.mark.parametrize(("observed_at", "availability", "reason"), [
+    ("2026-11-06T09:59:00Z", "measured", None),
+    ("2026-11-06T09:48:00Z", "measured", "weekly measurement is 12 min old"),
+    (None, "measured", "weekly measurement date unknown"),
+    ("2026-11-06T09:59:00Z", "stale", "weekly window stale"),
+    ("2026-11-06T09:59:00Z", "unavailable", "weekly window unavailable"),
+    ("2026-11-06T10:01:00Z", "measured", "weekly measurement date unknown"),
+])
+def test_row_freshness_uses_each_numeric_window(tmp_path, monkeypatch, observed_at, availability, reason):
+    monkeypatch.setattr("src.session_status.datetime", QuotaClock)
+    service = create_session_service({"base_dir": str(tmp_path)})
+    service["create_session"]("work", "codex")
+    service["record_status"]("work", {
+        "updated_at": QuotaClock.now(timezone.utc).isoformat(),
+        "remaining_5h_pct": 80,
+        "remaining_week_pct": 0,
+        "quota_windows": {"weekly": {"observed_at": observed_at, "availability": availability}},
+    })
+    row = service["get_status_row"]("work", cache_only=True)
+    assert row["quota_fresh"] is (reason is None)
+    assert row.get("quota_reason") == reason
+
+
+@pytest.mark.parametrize(("setting", "limit", "fresh"), [("30", 30, False), ("900", 900, True), ("NaN", 600, False)])
+def test_status_freshness_limit_override(tmp_path, monkeypatch, setting, limit, fresh):
+    monkeypatch.setattr("src.session_status.datetime", QuotaClock)
+    env = {"CDX_HOME": str(tmp_path), "CDX_QUOTA_FRESHNESS_SECONDS": setting}
+    service = create_session_service({"env": env})
+    service["create_session"]("work", "codex")
+    service["create_session"]("local", "ollama")
+    service["create_session"]("missing", "claude")
+    service["record_status"]("work", {
+        "updated_at": "2026-11-06T09:48:00Z", "remaining_5h_pct": 70,
+    })
+    stdout = io.StringIO()
+    assert main(["status", "--cached", "--json"], {"env": env, "stdout": stdout, "stderr": io.StringIO()}) == 0
+    payload = json.loads(stdout.getvalue())
+    rows = {row["session_name"]: row for row in payload["rows"]}
+    assert payload["quota_freshness_seconds"] == limit
+    assert rows["work"]["quota_fresh"] is fresh
+    assert rows["local"]["quota_fresh"] is None
+    assert "quota_reason" not in rows["local"]
+    assert rows["missing"]["quota_fresh"] is False
+    assert rows["missing"]["quota_reason"] == "Quota unavailable"
