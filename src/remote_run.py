@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 
 from .codex_usage import _request_codex_app_server, codex_auth_lock
 from .errors import CdxError
+from .run_registry import utc_now_iso
+from .run_signals import normalize_signal, prepare_signal_file
 
 
 def token_expiry(token):
@@ -89,6 +91,7 @@ def worker_input():
     source += 'OBSERVATION_MODULES = ' + repr(modules) + '\n'
     source += f'OBSERVATION_LIMITS = {MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_SCAN_SECONDS!r}\n'
     source += 'OLLAMA_SOURCE = ' + repr((directory / 'ollama_remote.py').read_text()) + '\n'
+    source += 'SIGNAL_SOURCE = ' + repr((directory / 'run_signals.py').read_text()) + '\n'
     source += (directory / 'remote_worker.py').read_text()
     return json.dumps(source).encode() + b'\n'
 
@@ -168,6 +171,8 @@ def run_remote(session, target, version, cwd=None, env_override=None, initial_pr
         _route_termination_to_interrupt,
     )
 
+    paths = _headless_artifact_paths(session, run_id, attempt)
+    session = {**session, 'signal_path': paths['signal_path']}
     if session['provider'] == 'ollama':
         launch = session.get('launch') or {}
         spec = {'command': 'ollama-http', 'args': [], 'env': {}}
@@ -219,10 +224,9 @@ def run_remote(session, target, version, cwd=None, env_override=None, initial_pr
         payload['gpu'] = True
     if (session.get('launch') or {}).get('ro_inputs'):
         payload['ro_inputs'] = session['launch']['ro_inputs']
-    paths = _headless_artifact_paths(session, run_id, attempt)
     paths['remote'] = target
     start = datetime.now(timezone.utc)
-    child = receiver = out = err = None
+    child = receiver = out = err = signals = None
     cancelled = timed_out = budget_exceeded = credential_expired = False
     handlers = _route_termination_to_interrupt()
     observation_ready = threading.Event()
@@ -243,10 +247,18 @@ def run_remote(session, target, version, cwd=None, env_override=None, initial_pr
                     with observation_lock:
                         paths['usage_evidence'] = evidence
                         observation_ready.set()
+                elif frame.get('stream') == 'signal':
+                    record = normalize_signal(frame.get('signal'))
+                    if record is not None:
+                        record['first_seen_at'] = utc_now_iso()
+                        signals.write(json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n')
+                        signals.flush()
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
 
     try:
+        prepare_signal_file(paths['signal_path'])
+        signals = open(paths['signal_path'], 'a', encoding='utf-8', errors='backslashreplace')
         out = open(paths['stdout_path'], 'w', encoding='utf-8')
         err = open(paths['stderr_path'], 'w', encoding='utf-8')
         child = subprocess.Popen(ssh_command(target, 'run', remote_prefix), env={**os.environ, **(env_override or {})},
@@ -299,6 +311,8 @@ def run_remote(session, target, version, cwd=None, env_override=None, initial_pr
             out.close()
         if err:
             err.close()
+        if signals:
+            signals.close()
         _restore_signal_handlers(handlers)
         _combine_headless_transcript(paths)
     info = {**_headless_run_info(paths, spec, start, child.returncode), 'remote': target,

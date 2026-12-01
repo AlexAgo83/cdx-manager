@@ -66,6 +66,7 @@
 | `cdx run-report <run_id> --json` | Full report, transcript metadata, and final payload for a run; `final_message` is the run's last assistant message, read from Claude's `result` envelope or Codex's last `agent_message` (null when neither exists) |
 | `cdx run-status <run_id> --json` | Status of one run by id |
 | `cdx run-tail <run_id> [--lines N] --json` | Last lines of a run's own output, while it is still running or after it finished |
+| `cdx run-signals <run_id> [--since N] --json` | Read signals the agent raised during a run |
 | `cdx runs [--limit N] [--since 7d\|today\|DATE] [--running] --json` | List recent runs; `--since` returns every run completed after the cursor and ignores `--limit`; `--running` returns every run still running, uncapped. A run's `kind` is one of the values `cdx schema --json` lists under `enums.kind` |
 | `cdx schema --json` | Publish the enums, mutually-exclusive argument groups, and error codes programmatic callers should validate against |
 | `cdx stats [name] [--since 7d\|today\|DATE] [--from DATE] [--to DATE] [--by session\|project\|model\|day] [--json]` | Aggregate launch counts, duration, and known token usage by session, for headless and interactive runs alike. `--by project` groups runs by the recorded canonical source repository (labelled by the shortest distinguishing path suffix; `project` in JSON holds the canonical identity, `session_name` the display label, and `-` explicitly means unknown), `--by model` by the model that served them (same totals, same pricing; default `session`). PROV. lists every provider a row saw, such as `claude+codex`. Without a session filter it also prints what rtk saved over the period (`rtk` in JSON), read with `rtk gain` from `RTK_DB_PATH` when set, else the shared history, and the older per-profile ones. |
@@ -560,6 +561,21 @@ cdx run-tail <run_id> --lines 50 --json
 ```
 
 It returns the last lines of the run's own `stdout_path` plus its current status, whether the run is still going or already finished. Lines are raw provider output, not summarized. Undecodable bytes come back with replacement characters rather than failing the call.
+
+### Agent signals
+
+A running agent can raise an issue with its supervisor by appending one UTF-8 JSON object and a newline to the file at `CDX_SIGNAL_FILE`. The prompt asks it to signal problems it cannot solve alone, then continue with the work it can do or end with a blocked result.
+
+```bash
+printf '%s\n' '{"level":"blocked","text":"The required build tool is missing."}' >> "$CDX_SIGNAL_FILE"
+cdx run-signals "$RUN_ID" --since 0 --json
+```
+
+The supported levels are `blocked`, `warning` and `question`. cdx skips malformed records, limits text to 2,000 characters, and reads at most the first 1 MiB of each signal file. The file is append-only. A record becomes visible when its newline arrives.
+
+Each entry in `signals` has a one-based `index`, a UTC `first_seen_at`, a `level` and `text`. Pass the last index you received as `--since` to fetch only newer entries. cdx records the time on the first local status or signals poll that sees the entry, or on controller receipt for an SSH worker. `run-status --json` includes `run.signal_count` and `run.last_signal`, which is `null` before the first signal. To poll a remote run, use the same controller and run ID as for `run-tail`.
+
+With `--isolate-workspace`, the signal file is a writable mount even when the checkout is read-only. Without workspace isolation, provider permissions still apply, including Codex's native read-only mode. Ollama runs are text generation and have no agent tools to write signals.
 
 **Pipe an untrusted prompt.** `--prompt-file -` reads the prompt from standard input, so arbitrary text never has to reach a command line or a temporary file the caller must clean up:
 

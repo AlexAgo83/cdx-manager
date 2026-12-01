@@ -15,6 +15,7 @@ from src.provider_background import (
     supports_native_background,
     turn_is_complete,
 )
+from src.run_signals import SIGNAL_ENV, SIGNAL_INSTRUCTION
 
 ON = {"CDX_EXPERIMENTAL_NATIVE_BG": "1"}
 
@@ -141,23 +142,24 @@ class BackgroundArgvTests(unittest.TestCase):
 
         def spawn(argv, **_kwargs):
             captured["argv"] = argv
+            captured["signal_path"] = _kwargs["env"][SIGNAL_ENV]
             raise OSError("stop after capturing argv")
 
-        fd, transcript_path = tempfile.mkstemp(suffix=".log")
-        os.close(fd)
-        try:
+        with tempfile.TemporaryDirectory() as directory:
+            signal_path = os.path.join(directory, "signals.jsonl")
             _spawn_provider_background_run(
                 session,
                 "do it",
-                {"transcript_path": transcript_path},
+                {"transcript_path": os.path.join(directory, "transcript.log"), "signal_path": signal_path},
                 {"spawn_detached": spawn},
                 "/tmp/repo",
             )
-        finally:
-            os.unlink(transcript_path)
+            self.assertTrue(os.path.isfile(signal_path))
+            self.assertEqual(captured["signal_path"], signal_path)
 
         argv = captured["argv"]
         self.assertEqual(argv[:2], ["claude", "--bg"])
+        self.assertEqual(argv[-1], f"{SIGNAL_INSTRUCTION}\n\ndo it")
         for flag in ("--print", "--output-format", "--max-budget-usd", "--fallback-model"):
             self.assertNotIn(flag, argv, f"{flag} is print-only and must not reach a --bg launch")
         # The settings that do apply to a session still travel.

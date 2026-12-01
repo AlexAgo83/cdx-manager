@@ -69,6 +69,7 @@ RUN_EFFORT_VALUES = REASONING_EFFORT_VALUES
 RUNS_USAGE = "Usage: cdx runs [--limit N] [--since 7d|today|DATE] [--running] --json"
 RUN_STATUS_USAGE = "Usage: cdx run-status <run_id> --json"
 RUN_REPORT_USAGE = "Usage: cdx run-report <run_id> --json"
+RUN_SIGNALS_USAGE = "Usage: cdx run-signals <run_id> [--since N] --json"
 RUN_TAIL_USAGE = "Usage: cdx run-tail <run_id> [--lines N] --json"
 SCHEMA_USAGE = "Usage: cdx schema --json"
 TRAY_USAGE = "Usage: cdx tray status [--json] [--refresh] [--beat] | cdx tray install [--json] [--yes] [--autostart|--no-autostart] [--alerts|--no-alerts] | cdx tray launch|stop|uninstall|doctor [--json] | cdx tray autostart [on|off|status] [--json] | cdx tray events [--json] | cdx tray ack <id>... [--json] | cdx tray heartbeat [--json] | cdx tray alerts [on|off|status] [--json] | cdx tray plugin [status|enable <name>|disable <name>|run <action>] [--json] | cdx tray terminal [status|list|set <app>|clear] [--json] | cdx tray sort [status|set <capacity|reset|recent>] [--json]"
@@ -1204,6 +1205,22 @@ def _parse_run_tail_args(rest):
     if not parsed["json"] or len(parsed["ids"]) != 1:
         raise CdxError(RUN_TAIL_USAGE)
     return {"run_id": parsed["ids"][0], "lines": parsed["lines"], "json": True}
+
+
+def _parse_run_signals_args(rest):
+    parsed = _parse_flag_args(rest, {
+        "--since": {"key": "since", "type": "str", "default": "0"},
+        "--json": {"key": "json", "type": "bool", "default": False},
+    }, RUN_SIGNALS_USAGE, positionals_key="ids", max_positionals=1)
+    if not parsed["json"] or len(parsed["ids"]) != 1:
+        raise CdxError(RUN_SIGNALS_USAGE)
+    try:
+        since = int(parsed["since"])
+    except ValueError as error:
+        raise CdxArgumentError("--since must be an integer.", code=ARG_CODE_INVALID_VALUE, arguments=["--since"]) from error
+    if since < 0:
+        raise CdxArgumentError("--since must be non-negative.", code=ARG_CODE_OUT_OF_RANGE, arguments=["--since"])
+    return parsed["ids"][0], since
 
 
 def _parse_run_tail_lines(value):

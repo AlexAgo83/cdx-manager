@@ -45,21 +45,24 @@ class WorkspaceSandboxTests(unittest.TestCase):
 
         def confine(command, tree, **kw):
             captured.update(command=command, **kw)
+            self.assertTrue(Path(kw["signal_path"]).is_file())
             return ["bwrap", "confined"], {"HOME": "/home/agent"}
 
         class Reached(Exception):
             pass
 
-        session = {"provider": "codex", "authHome": "/profile",
-                   "launch": {"permission": permission, "network_access": network, "isolate_workspace": True}}
+        def spawn(*args, **kwargs):
+            raise Reached
+
         with TemporaryDirectory() as tree, \
                 mock.patch.object(provider_runtime, "_build_headless_launch_spec", lambda *a, **kw: spec), \
                 mock.patch("src.remote_run.remote_auth_lock"), \
                 mock.patch("src.remote_run.temporary_auth", return_value={**credential(), "tokens": {**credential()["tokens"], "refresh_token": ""}}), \
-                mock.patch.object(workspace_sandbox, "sandbox_command", confine), \
-                mock.patch.object(provider_runtime, "_headless_artifact_paths", mock.Mock(side_effect=Reached)):
+                mock.patch.object(workspace_sandbox, "sandbox_command", confine):
+            session = {"provider": "codex", "authHome": str(Path(tree) / "profile"),
+                       "launch": {"permission": permission, "network_access": network, "isolate_workspace": True}}
             with self.assertRaises(Reached):
-                provider_runtime._run_headless_provider_command(session, cwd=str(Path(tree)))
+                provider_runtime._run_headless_provider_command(session, cwd=tree, spawn=spawn)
         self.assertEqual(spec["command"], "bwrap")
         return captured
 
