@@ -127,7 +127,7 @@ def test_status_fresh_probes_only_stale_supported_profiles(tmp_path, monkeypatch
     assert claude.call_args.kwargs["timeout"] == 60
 
 
-def test_select_ranks_stale_capacity_as_unknown(tmp_path, monkeypatch):
+def test_select_excludes_stale_capacity_even_without_a_fresh_alternative(tmp_path, monkeypatch):
     monkeypatch.setattr("src.session_status.datetime", QuotaClock)
     service = create_session_service({"base_dir": str(tmp_path)})
     service["create_session"]("a-stale", "codex")
@@ -137,15 +137,21 @@ def test_select_ranks_stale_capacity_as_unknown(tmp_path, monkeypatch):
     service["create_session"]("z-fresh", "codex")
     service["record_status"]("z-fresh", _measurement(40))
 
-    def select():
+    def select(expected_code):
         stdout = io.StringIO()
         assert main(["select", "--provider", "codex", "--json"], {
             "service": service, "stdout": stdout, "stderr": io.StringIO(),
-        }) == 0
+        }) == expected_code
         return json.loads(stdout.getvalue())
 
-    assert select()["session"] == "z-fresh"
+    assert select(0)["session"] == "z-fresh"
     service["remove_session"]("z-fresh")
-    selected = select()
-    assert selected["session"] == "a-stale"
-    assert selected["available_pct"] is None
+    result = select(1)
+    assert result["error"]["code"] == "no_suitable_session"
+    assert result["rejected"] == [{
+        "session": "a-stale",
+        "provider": "codex",
+        "code": "quota_fresh",
+        "reason": "5h measurement is 12 min old",
+        "quota_reason": "5h measurement is 12 min old",
+    }]

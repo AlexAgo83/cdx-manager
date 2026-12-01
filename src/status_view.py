@@ -223,9 +223,8 @@ def _format_auth_status(row):
 def recommend_priority_rows(rows):
     """Sessions to recommend, best first.
 
-    Delegates to the one ranking every selector shares, so `cdx next`, `cdx
-    status`, and `cdx ready` cannot disagree with `cdx select` and `cdx run
-    --provider` about which session is best.
+    Uses the shared ranking with advisory eligibility, including sessions
+    expected to become available after a quota reset.
     """
     ordered, _decision = rank_sessions(rows, _now_timestamp(), _priority_reset_timestamp)
     return ordered

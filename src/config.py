@@ -6,6 +6,9 @@ PROVIDER_CLAUDE = "claude"
 PROVIDER_ANTIGRAVITY = "antigravity"
 PROVIDER_OLLAMA = "ollama"
 PROVIDERS = (PROVIDER_CODEX, PROVIDER_CLAUDE, PROVIDER_ANTIGRAVITY, PROVIDER_OLLAMA)
+# Providers that explicitly support multiple automatic runs per profile can
+# declare their capacity here. Undeclared providers have one slot.
+PROVIDER_RUN_CAPACITIES: dict[str, int] = {}
 
 # The values cdx accepts, defined once. Every validator, normalizer, and
 # `cdx schema --json` derives from these. They used to be restated in

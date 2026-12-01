@@ -2,6 +2,7 @@ import os
 import sys
 
 from .cli_args import ARG_CODE_INVALID_VALUE
+from .config import PROVIDER_OLLAMA
 from .errors import CdxArgumentError, CdxError
 from .provider_runtime import headless_permission_disables_network
 from .quota_provenance import trusted_available_pct
@@ -128,7 +129,7 @@ def run_warnings(parsed, session, selection_row=None):
     looks fine and quietly did less than it was asked to.
     """
     warnings = []
-    if selection_row is not None and trusted_available_pct(selection_row) is None:
+    if selection_row is not None and selection_row.get("provider") != PROVIDER_OLLAMA and trusted_available_pct(selection_row) is None:
         warnings.append({
             "code": "session_selected_without_status",
             "message": (

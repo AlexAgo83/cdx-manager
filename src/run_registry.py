@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .errors import CdxError
 from .fs_utils import atomic_write
+from .quota_provenance import DEFAULT_RUN_COST, _observation_time, measured_run_cost
 from .run_usage import _parse_json_records, coerce_usage
 from .session_helpers import _process_is_running
 
@@ -162,6 +163,35 @@ def _refresh_stale_runs(data):
 # Every update rewrites the whole registry under the lock, so it must not grow
 # with every run ever made. Running runs are always kept; runs are newest first.
 MAX_FINISHED_RUNS = 500
+RECENT_QUOTA_SAMPLES = 10
+
+
+def selection_stats(runs):
+    stats = {}
+    for run in runs:
+        occupancies = run.get("occupancies") or [run]
+        for occupancy in occupancies:
+            name = occupancy.get("session")
+            if not name:
+                continue
+            session = stats.setdefault(name, {"running_runs": 0, "last_used_ts": float("-inf"), "costs": []})
+            completed = occupancy.get("ended_at") if run.get("status") != "stale" else None
+            last_used = _observation_time(completed or occupancy.get("started_at"))
+            if last_used:
+                session["last_used_ts"] = max(session["last_used_ts"], last_used.timestamp())
+        session = stats.get(run.get("session"))
+        if session is None:
+            continue
+        if run.get("status") == "running":
+            session["running_runs"] += 1
+        elif len(session["costs"]) < RECENT_QUOTA_SAMPLES:
+            cost = measured_run_cost(run)
+            if cost is not None:
+                session["costs"].append(cost)
+    for session in stats.values():
+        costs = session.pop("costs")
+        session["mean_cost"] = sum(costs) / len(costs) if len(costs) >= 3 else DEFAULT_RUN_COST
+    return stats
 
 
 def _prune_finished_runs(data):
@@ -230,6 +260,23 @@ def _check_capacity(data, max_parallel):
         )
 
 
+def _check_session_capacity(data, session, capacity, run_id):
+    if capacity is None:
+        return
+    running = sum(
+        run.get("status") == "running" and run.get("session") == session and run.get("run_id") != run_id
+        for run in data["runs"]
+    )
+    if running >= capacity:
+        raise CdxError(f"Session is full: {session} ({running} running, capacity {capacity}).", code="session_busy")
+
+
+def _mark_quota_overlap(data, run, session):
+    for other in data["runs"]:
+        if other is not run and other.get("status") == "running" and other.get("session") == session:
+            other["quota_overlap"] = run["quota_overlap"] = True
+
+
 class RunRegistry:
     def __init__(self, base_dir):
         self.path = registry_path(base_dir)
@@ -244,14 +291,17 @@ class RunRegistry:
             _check_capacity(_read_registry(self.path), max_parallel)
 
     def start(self, run_id, *, kind, session, provider, model, cwd, artifacts=None, label=None, max_parallel=None,
-              parent_run_id=None, conversation_id=None, launch=None, reasoning_effort=None, project=None, project_source="unknown", remote=None):
+              parent_run_id=None, conversation_id=None, launch=None, reasoning_effort=None, project=None, project_source="unknown", remote=None,
+              quota_start=None, session_capacity=None):
         with _registry_lock(self.path):
             data = _read_registry(self.path)
             _refresh_stale_runs(data)
+            _check_session_capacity(data, session, session_capacity, run_id)
             for run in data["runs"]:
                 if (run.get("run_id") != run_id and run.get("status") == "running"
                         and run.get("session") == session and (remote or run.get("remote"))):
                     raise CdxError(f"Session is busy on the controller or a worker: {session}", code="session_busy")
+            previous = next((run for run in data["runs"] if run.get("run_id") == run_id), None)
             data["runs"] = [run for run in data["runs"] if run.get("run_id") != run_id]
             if max_parallel:
                 # Counted under the lock and without this run's own record, which a
@@ -259,6 +309,10 @@ class RunRegistry:
                 _check_capacity(data, max_parallel)
             record = _base_record(run_id, kind=kind, session=session, provider=provider, model=model, cwd=cwd, artifacts=artifacts)
             record["remote"] = remote
+            record["quota_start"] = quota_start
+            if previous and previous.get("quota_overlap"):
+                record["quota_overlap"] = True
+            _mark_quota_overlap(data, record, session)
             record.update(parent_run_id=parent_run_id, conversation_id=conversation_id,
                           launch=dict(launch or {}), reasoning_effort=reasoning_effort,
                           project=project, project_source=project_source)
@@ -314,7 +368,7 @@ class RunRegistry:
                 return run
             return None
 
-    def migrate(self, run_id, *, session, provider, reason):
+    def migrate(self, run_id, *, session, provider, reason, session_capacity=None):
         """Move a still-running run onto another session, keeping one run_id.
 
         Closes the current occupancy with the reason it ended and opens the
@@ -323,6 +377,8 @@ class RunRegistry:
         """
         with _registry_lock(self.path):
             data = _read_registry(self.path)
+            _refresh_stale_runs(data)
+            _check_session_capacity(data, session, session_capacity, run_id)
             now = utc_now_iso()
             for run in data["runs"]:
                 if run.get("run_id") != run_id:
@@ -341,6 +397,7 @@ class RunRegistry:
                 run["occupancies"] = occupancies
                 run["session"] = session
                 run["provider"] = provider
+                _mark_quota_overlap(data, run, session)
                 _write_registry(self.path, data)
                 return run
             return None
@@ -355,11 +412,11 @@ class RunRegistry:
                     _write_registry(self.path, data)
                     return
 
-    def finish(self, run_id, *, status, final_payload=None, run_info=None, error=None, task_report=None):
+    def finish(self, run_id, *, status, final_payload=None, run_info=None, error=None, task_report=None, quota_end=None):
         with _registry_lock(self.path):
-            return self._finish_locked(run_id, status=status, final_payload=final_payload, run_info=run_info, error=error, task_report=task_report)
+            return self._finish_locked(run_id, status=status, final_payload=final_payload, run_info=run_info, error=error, task_report=task_report, quota_end=quota_end)
 
-    def _finish_locked(self, run_id, *, status, final_payload=None, run_info=None, error=None, task_report=None):
+    def _finish_locked(self, run_id, *, status, final_payload=None, run_info=None, error=None, task_report=None, quota_end=None):
         data = _read_registry(self.path)
         now = utc_now_iso()
         for run in data["runs"]:
@@ -367,6 +424,7 @@ class RunRegistry:
                 continue
             run["status"] = status
             run["ended_at"] = now
+            run["quota_end"] = quota_end
             occupancies = run.get("occupancies") or []
             if occupancies and occupancies[-1].get("ended_at") is None:
                 occupancies[-1]["ended_at"] = now
@@ -434,7 +492,7 @@ class RunRegistry:
             return [run for run in runs if run.get("status") == "running"]
         if since is not None:
             return [run for run in runs if _completed_after(run, since)]
-        return runs[: max(0, int(limit or 20))]
+        return runs if limit is None else runs[: max(0, int(limit or 20))]
 
     def get(self, run_id):
         with _registry_lock(self.path):

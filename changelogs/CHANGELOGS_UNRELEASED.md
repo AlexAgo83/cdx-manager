@@ -1,5 +1,11 @@
 # Unreleased
 
+## Automatic session selection
+
+- Apply the same account policy, quota freshness and per-profile capacity filters to `cdx select`, provider-selected runs and automatic failover.
+- Add `--exclude`, `--min-available` and `--avoid-provider`, and report a reason for each rejected profile when selection fails.
+- Record run quota snapshots, use clean samples to estimate the quota needed for a run, and break ranking ties by idle status and least recent use.
+
 ## Quota freshness in status
 
 - Report `quota_fresh`, a reason when quota is untrusted, and the configurable 600-second freshness limit in status JSON. Use the same quota evidence in session selection and Vision resolution.

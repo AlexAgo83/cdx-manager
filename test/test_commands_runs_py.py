@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from cli_test_support import (  # noqa: F401
@@ -41,6 +42,7 @@ from src.cli import (
 from src.cli_args import (
     RUN_USAGE,
     _parse_run_args,
+    _parse_select_args,
 )
 from src.errors import CdxError
 from src.run_registry import RunRegistry
@@ -1444,6 +1446,140 @@ class RunsCommandTests(CliTestBase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["source"], "cdx")
         self.assertEqual(payload["error"]["code"], "no_suitable_session")
+        self.assertEqual(payload["rejected"][0]["reason"], "Session is logged out.")
+
+    def test_select_reports_each_automatic_filter_in_json(self):
+        directory = self.make_temp_dir()
+        service = create_session_service({"base_dir": directory})
+        names = ("ask", "never", "stale", "unmeasured", "low", "limit", "full", "zero", "excluded", "also-excluded")
+        for name in names:
+            service["create_session"](name, "claude")
+            service["update_auth_state"](name, lambda auth: {**auth, "status": "authenticated"})
+            service["record_status"](name, {"remaining_5h_pct": 80})
+        service["set_launch_settings"]("ask", {"policy": "ask-first"})
+        service["set_launch_settings"]("never", {"policy": "never"})
+        service["set_launch_settings"]("zero", {"max_parallel": 0})
+        old = (datetime.now(timezone.utc) - timedelta(seconds=601)).isoformat()
+        service["record_status"]("stale", {"remaining_5h_pct": 80, "updated_at": old})
+        service["record_status"]("unmeasured", {"remaining_5h_pct": 80, "quota_windows": {"5h": {"availability": "unavailable"}}})
+        service["record_status"]("low", {"remaining_5h_pct": 19})
+        service["record_status"]("limit", {"remaining_5h_pct": 80, "rate_limit_reached": "blocked"})
+        RunRegistry(directory).start("active", kind=None, session="full", provider="claude", model=None, cwd=directory)
+
+        output = self.make_io()
+        self.assertEqual(main(["select", "--provider", "claude", "--min-available", "20",
+                               "--exclude", "excluded, also-excluded", "--json"], {**output, "service": service}), 1)
+        payload = json.loads(output["stdout"].getvalue())
+        rejected = {row["session"]: row for row in payload["rejected"]}
+        self.assertEqual(set(rejected), set(names))
+        filters = {item["name"] for item in payload["selection_policy"]["filters"]}
+        self.assertTrue(all(row["code"] in filters for row in rejected.values()))
+        for name in ("ask", "never"):
+            self.assertEqual(rejected[name]["code"], "policy")
+            self.assertIn("ask-first" if name == "ask" else "never", rejected[name]["reason"])
+        for name in ("stale", "unmeasured"):
+            self.assertEqual(rejected[name]["code"], "quota_fresh")
+            self.assertEqual(rejected[name]["quota_reason"], service["get_status_row"](name)["quota_reason"])
+        for name, available in (("low", 19), ("limit", 0)):
+            self.assertEqual(rejected[name]["code"], "availability")
+            self.assertEqual(rejected[name]["available_pct"], available)
+            self.assertEqual(rejected[name]["required_available_pct"], 20)
+        self.assertEqual((rejected["full"]["running_runs"], rejected["full"]["capacity"]), (1, 1))
+        self.assertEqual((rejected["zero"]["running_runs"], rejected["zero"]["capacity"]), (0, 0))
+        for name in ("excluded", "also-excluded"):
+            self.assertEqual(rejected[name]["code"], "excluded")
+
+    def test_select_breaks_ties_by_idle_then_least_recently_used(self):
+        directory = self.make_temp_dir()
+        service = create_session_service({"base_dir": directory})
+        for name in ("a-busy", "b-used", "z-idle"):
+            service["create_session"](name, "ollama")
+        registry = RunRegistry(directory)
+        registry.start("past", kind=None, session="b-used", provider="ollama", model=None, cwd=directory)
+        registry.finish("past", status="succeeded")
+        registry.start("live", kind=None, session="a-busy", provider="ollama", model=None, cwd=directory)
+
+        with mock.patch.dict("src.session_ranking.PROVIDER_RUN_CAPACITIES", {"ollama": 3}):
+            for excluded, winner, factor in (
+                ("b-used", "z-idle", "idle"), ("a-busy", "z-idle", "least_recently_used"),
+            ):
+                output = self.make_io()
+                self.assertEqual(main(["select", "--exclude", excluded, "--json"], {**output, "service": service}), 0)
+                payload = json.loads(output["stdout"].getvalue())
+                self.assertEqual((payload["session"], payload["deciding_factor"], payload["capacity"]), (winner, factor, 3))
+            service["set_launch_settings"]("a-busy", {"max_parallel": 1})
+            output = self.make_io()
+            self.assertEqual(main(["select", "--exclude", "b-used,z-idle", "--json"], {**output, "service": service}), 1)
+            rejected = {row["session"]: row for row in json.loads(output["stdout"].getvalue())["rejected"]}
+            self.assertEqual((rejected["a-busy"]["running_runs"], rejected["a-busy"]["capacity"]), (1, 1))
+
+    def test_select_avoids_provider_at_equal_priority(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        service["create_session"]("local", "ollama")
+        service["create_session"]("cloud", "claude")
+        service["record_status"]("cloud", {"remaining_5h_pct": 80})
+        for priority, winner, factor in ((0, "local", "avoid_provider"), (1, "cloud", "priority")):
+            service["set_launch_settings"]("cloud", {"priority": priority})
+            output = self.make_io()
+            self.assertEqual(main(["select", "--avoid-provider", "claude", "--json"], {**output, "service": service}), 0)
+            payload = json.loads(output["stdout"].getvalue())
+            self.assertEqual((payload["session"], payload["deciding_factor"]), (winner, factor))
+
+    def test_select_rejects_invalid_min_available(self):
+        for value in ("-1", "101", "nan", "too much"):
+            with self.subTest(value=value), self.assertRaisesRegex(CdxError, "--min-available"):
+                _parse_select_args(["--min-available=" + value, "--json"])
+
+    def test_select_cost_threshold_requires_three_clean_runs_and_ignores_resets(self):
+        directory = self.make_temp_dir()
+        service = create_session_service({"base_dir": directory})
+        service["create_session"]("work", "claude")
+        registry = RunRegistry(directory)
+        now = datetime.now(timezone.utc)
+        reset = (now + timedelta(hours=1)).isoformat()
+
+        def finish_sample(run_id, cost, end_reset=reset):
+            before = {"5h": {"remaining_pct": 80, "reset_at": reset, "availability": "measured",
+                            "observed_at": (now - timedelta(minutes=1)).isoformat()}}
+            after = {"5h": {**before["5h"], "remaining_pct": 80 - cost, "reset_at": end_reset,
+                           "observed_at": now.isoformat()}}
+            with mock.patch("src.run_registry.utc_now_iso", return_value=(now - timedelta(seconds=1)).isoformat()):
+                registry.start(run_id, kind=None, session="work", provider="claude", model=None, cwd=directory, quota_start=before)
+            registry.finish(run_id, status="succeeded", quota_end=after)
+
+        def select(available, expected_code):
+            service["record_status"]("work", {"remaining_5h_pct": available})
+            output = self.make_io()
+            self.assertEqual(main(["select", "--provider", "claude", "--json"], {**output, "service": service}), expected_code)
+            payload = json.loads(output["stdout"].getvalue())
+            return (payload if expected_code == 0 else payload["rejected"][0])["required_available_pct"]
+
+        self.assertEqual(select(14, 1), 15)
+        finish_sample("one", 4)
+        finish_sample("two", 8)
+        finish_sample("reset", 50, (now + timedelta(hours=6)).isoformat())
+        self.assertEqual(select(14, 1), 15)
+        finish_sample("three", 12)
+        self.assertEqual(select(12, 0), 12)
+        self.assertEqual(select(11, 1), 12)
+
+    def test_run_records_remaining_quota_at_both_ends(self):
+        directory = self.make_temp_dir()
+        reset = (datetime.now().astimezone() + timedelta(hours=1)).strftime("%b %d %H:%M")
+        fetch = mock.Mock(side_effect=[
+            {"remaining_5h_pct": 90, "reset_5h_at": reset},
+            {"remaining_5h_pct": 80, "reset_5h_at": reset},
+        ])
+        service = create_session_service({"base_dir": directory, "fetchCodexRateLimits": fetch})
+        self._authenticated_codex_session(service)
+        output = self.make_io()
+        result = main(["run", "work", "--cwd", directory, "--prompt", "Work", "--json"],
+                      self.make_run_ctx(output, service, spawn_headless=lambda *_, **kw: _HeadlessChild(0)))
+        self.assertEqual(result, 0, output["stdout"].getvalue())
+        run = RunRegistry(directory).get(json.loads(output["stdout"].getvalue())["run_id"])
+        self.assertEqual(run["quota_start"]["5h"]["remaining_pct"], 90)
+        self.assertEqual(run["quota_end"]["5h"]["remaining_pct"], 80)
+        self.assertEqual(fetch.call_count, 2)
 
     def test_select_require_ready_allows_local_no_auth_provider(self):
         target_dir = self.make_temp_dir()
@@ -2976,7 +3112,7 @@ class RunsCommandTests(CliTestBase):
         self.assertNotIn("require_ready", [f["name"] for f in policy["factors"]])
         self.assertIn("require_ready", [f["name"] for f in policy["filters"]])
 
-    def test_run_warns_when_it_selects_a_session_with_no_status(self):
+    def test_run_auto_selection_rejects_a_session_with_no_status(self):
         target_dir = self.make_temp_dir()
         service = create_session_service({"base_dir": target_dir})
         session = service["create_session"]("blind", "codex")
@@ -2985,22 +3121,17 @@ class RunsCommandTests(CliTestBase):
             json.dump({"tokens": {"access_token": "token"}}, handle)
         service["update_auth_state"]("blind", lambda auth: {**auth, "status": "authenticated"})
 
-        def spawn(_argv, **kwargs):
-            kwargs["stdout"].write("ok\n")
-            return _HeadlessChild(0)
-
+        spawn = mock.Mock()
         io_obj = self.make_io()
         self.assertEqual(main([
             "run", "--provider", "codex", "--cwd", target_dir, "--prompt", "Do it",
             "--permission", "full", "--json",
-        ], self.make_run_ctx(io_obj, service, spawn_headless=spawn)), 0)
+        ], self.make_run_ctx(io_obj, service, spawn_headless=spawn)), 1)
 
         payload = json.loads(io_obj["stdout"].getvalue())
-        # No availability was ever recorded, so the ranking chose on nothing.
-        self.assertIn(
-            "session_selected_without_status",
-            [warning["code"] for warning in payload["warnings"]],
-        )
+        self.assertEqual(payload["error"]["code"], "no_suitable_session")
+        self.assertEqual(payload["rejected"][0]["code"], "quota_fresh")
+        spawn.assert_not_called()
 
     def test_run_no_suitable_session_includes_launcher(self):
         target_dir = self.make_temp_dir()

@@ -64,6 +64,28 @@ class RunRegistryTests(unittest.TestCase):
         listed = self.registry.list()
         self.assertEqual(listed[0]["status"], "running")
 
+    def test_automatic_capacity_is_checked_when_starting_or_moving_a_run(self):
+        self._start("active")
+        other = self.registry.start("other", kind="assistant", session="other", provider="codex", model=None, cwd=self.base_dir)
+        with self.assertRaisesRegex(CdxError, "Session is full: work"):
+            self.registry.start("new", kind="assistant", session="work", provider="codex", model=None,
+                                cwd=self.base_dir, session_capacity=1)
+        self.assertIsNone(self.registry.get("new"))
+        with self.assertRaisesRegex(CdxError, "Session is full: work"):
+            self.registry.migrate("other", session="work", provider="codex", reason="rate_limited", session_capacity=1)
+        self.assertEqual(self.registry.get("other")["occupancies"], other["occupancies"])
+        self.registry.finish("active", status="succeeded")
+        self.registry.migrate("other", session="work", provider="codex", reason="rate_limited", session_capacity=1)
+        self.assertEqual([run["session"] for run in self.registry.list(running=True)], ["work"])
+
+    def test_runs_sharing_quota_at_the_same_time_are_marked_as_overlapping(self):
+        self._start("first")
+        self._start("second")
+        self.registry.finish("first", status="succeeded")
+        self._start("second")
+        self.assertTrue(self.registry.get("first")["quota_overlap"])
+        self.assertTrue(self.registry.get("second")["quota_overlap"])
+
     def test_run_with_dead_pid_is_marked_stale(self):
         self._start("run-1")
         data_path = self.registry.path
