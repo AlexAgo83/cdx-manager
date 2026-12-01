@@ -9,6 +9,7 @@ from .errors import CdxError
 from .fs_utils import atomic_write
 from .quota_provenance import DEFAULT_RUN_COST, _observation_time, measured_run_cost
 from .run_activity import observe_output, recent_median_durations, stall_reason
+from .run_signals import read_signals
 from .run_usage import _parse_json_records, coerce_usage
 from .session_helpers import _process_is_running
 
@@ -349,7 +350,7 @@ class RunRegistry:
             for run in data["runs"]:
                 if run.get("run_id") == run_id and run.get("status") == "running":
                     run["attempt_id"] = artifacts.get("attempt_id")
-                    run["artifacts"] = {key: artifacts.get(key) for key in ("transcript_path", "stdout_path", "stderr_path")}
+                    run["artifacts"].update({key: artifacts.get(key) for key in ("transcript_path", "stdout_path", "stderr_path")})
                     _write_registry(self.path, data)
                     return run
         return None
@@ -497,6 +498,30 @@ class RunRegistry:
 
         runs = self._read_runs(select, activity_idle_seconds)
         return runs[0] if runs else None
+
+    def observe_signals(self, run):
+        path = (run.get("artifacts") or {}).get("signal_path")
+        if not path:
+            return []
+        if run.get("remote"):
+            signals, _ = read_signals(path, transported=True)
+        else:
+            # Keep observation times outside the provider's writable directory.
+            seen_path = os.path.dirname(path) + ".seen.json"
+            with _registry_lock(seen_path, label="run signal observations"):
+                signals, _ = read_signals(path)
+                try:
+                    with open(seen_path, encoding="utf-8") as handle:
+                        seen = json.load(handle)
+                except FileNotFoundError:
+                    seen = []
+                new_count = len(signals) - len(seen)
+                if new_count > 0:
+                    seen.extend([utc_now_iso()] * new_count)
+                    atomic_write(seen_path, json.dumps(seen), mode=0o600)
+                for signal, timestamp in zip(signals, seen):
+                    signal["first_seen_at"] = timestamp
+        return [dict(signal, index=index) for index, signal in enumerate(signals, start=1)]
 
     def _read_runs(self, select, activity_idle_seconds):
         with _registry_lock(self.path):

@@ -46,6 +46,7 @@ from src.cli_args import (
 )
 from src.errors import CdxError
 from src.run_registry import RunRegistry
+from src.run_signals import SIGNAL_ENV, SIGNAL_INSTRUCTION, SIGNAL_READ_BYTES
 from src.session_ranking import RANKING_FACTORS
 from src.session_service import create_session_service
 
@@ -1943,13 +1944,16 @@ class RunsCommandTests(CliTestBase):
         service["create_session"]("other-provider", "ollama")
         seen = []
         run_ids = set()
+        signal_paths = set()
 
         def spawn(argv, **kwargs):
             run = RunRegistry(target_dir).list(limit=1)[0]
             run_ids.add(run["run_id"])
             model = argv[argv.index("--model") + 1]
             seen.append((run["session"], model))
-            self.assertEqual(argv[-1], "Do it")
+            self.assertEqual(argv[-1], f"{SIGNAL_INSTRUCTION}\n\nDo it")
+            self.assertEqual(kwargs["env"][SIGNAL_ENV], run["artifacts"]["signal_path"])
+            signal_paths.add(kwargs["env"][SIGNAL_ENV])
             if run["session"] == "low":
                 return _HeadlessChild(0)
             kwargs["stdout"].write(json.dumps({"type": "turn.failed", "error": {
@@ -1964,6 +1968,7 @@ class RunsCommandTests(CliTestBase):
         self.assertEqual(seen, [("work", model) for model in ("primary", "backup", "last") for _ in range(3)]
                          + [("high", "primary")] * 3 + [("low", "primary")])
         self.assertEqual(len(run_ids), 1)
+        self.assertEqual(len(signal_paths), 1)
         self.assertEqual(sleep.call_args_list, [mock.call(delay) for _ in range(4) for delay in (1, 2)])
         payload = json.loads(io_obj["stdout"].getvalue())
         events = payload["recovery_events"]
@@ -3004,6 +3009,60 @@ class RunsCommandTests(CliTestBase):
         self.assertEqual(payload["stdout_path"], stdout_path)
         self.assertEqual(payload["status"], "running")
 
+    def test_run_signals_and_status_share_a_persistent_cursor(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        self._authenticated_codex_session(service)
+        cwd = self.make_temp_dir()
+        first_seen = "2026-01-01T00:00:00Z"
+        second_seen = "2026-01-01T00:00:01Z"
+
+        def poll(action, run_id, *args):
+            output = self.make_io()
+            self.assertEqual(main([action, run_id, *args, "--json"], self.make_run_ctx(output, service)), 0)
+            return json.loads(output["stdout"].getvalue())
+
+        def spawn(argv, **kwargs):
+            running = RunRegistry(service["base_dir"]).list(limit=1)[0]
+            run_id = running["run_id"]
+            path = pathlib.Path(kwargs["env"][SIGNAL_ENV])
+            self.assertEqual(str(path), running["artifacts"]["signal_path"])
+            self.assertIn(SIGNAL_INSTRUCTION, argv[-1])
+            status = poll("run-status", run_id)["run"]
+            self.assertEqual((status["signal_count"], status["last_signal"]), (0, None))
+            first = {"level": "warning", "text": "é" * 2001, "first_seen_at": "ignored"}
+            second = {"level": "question", "text": "Which branch?"}
+            with path.open("ab") as handle:
+                handle.write(b'junk\n[]\n{"level":[],"text":"bad"}\n{"level":"blocked","text":4}\n\xff\n')
+                handle.write((json.dumps(first) + "\n" + json.dumps(second)).encode())
+            with mock.patch("src.run_registry.utc_now_iso", return_value=first_seen):
+                signals = poll("run-signals", run_id)["signals"]
+            self.assertEqual(signals, [{"index": 1, "first_seen_at": first_seen, "level": "warning", "text": "é" * 2000}])
+            with path.open("ab") as handle:
+                handle.write(b'\n' + b'x' * SIGNAL_READ_BYTES + b'\n{"level":"blocked","text":"past the cap"}\n')
+            with mock.patch("src.run_registry.utc_now_iso", return_value=second_seen):
+                status = poll("run-status", run_id)["run"]
+            last = {"index": 2, "first_seen_at": second_seen, **second}
+            self.assertEqual(status["signal_count"], 2)
+            self.assertEqual(status["last_signal"], last)
+            self.assertEqual(poll("run-signals", run_id, "--since", "0")["signals"], signals + [last])
+            self.assertEqual(poll("run-signals", run_id, "--since=1")["signals"], [last])
+            self.assertEqual(poll("run-signals", run_id, "--since", "2")["signals"], [])
+            return _HeadlessChild(0)
+
+        output = self.make_io()
+        self.assertEqual(main(["run", "work", "--cwd", cwd, "--prompt", "Work", "--json"],
+                              self.make_run_ctx(output, service, spawn_headless=spawn)), 0)
+        run = json.loads(output["stdout"].getvalue())
+        self.assertEqual(poll("run-status", run["run_id"])["run"]["last_signal"]["first_seen_at"], second_seen)
+
+    def test_run_signals_rejects_invalid_cursors(self):
+        service = create_session_service({"base_dir": self.make_temp_dir()})
+        for value in ("invalid", "-1"):
+            output = self.make_io()
+            with self.assertRaises(CdxError) as caught:
+                main(["run-signals", "unknown", f"--since={value}", "--json"], self.make_run_ctx(output, service))
+            self.assertEqual(json.loads(format_json_error(caught.exception))["error"]["arguments"], ["--since"])
+
     def test_run_activity_tracks_output_across_status_and_list(self):
         service = create_session_service({"base_dir": self.make_temp_dir()})
         registry = RunRegistry(service["base_dir"])
@@ -3521,3 +3580,8 @@ class RunCapOrderingTests(CliTestBase):
         self.assertIsNone(_env_max_runs({"env": {"CDX_MAX_RUNS": "0"}}))
         self.assertIsNone(_env_max_runs({"env": {"CDX_MAX_RUNS": "-3"}}))
         self.assertEqual(_env_max_runs({"env": {"CDX_MAX_RUNS": "2"}}), 2)
+
+
+def test_signal_instruction_has_no_windows_shell_syntax():
+    # The instruction prefixes every run prompt, which crosses cmd.exe on Windows.
+    assert not set('|&<>^%"') & set(SIGNAL_INSTRUCTION)

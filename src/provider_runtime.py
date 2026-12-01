@@ -27,6 +27,7 @@ from .config import (
     split_extra_args,
 )
 from .errors import CdxError
+from .run_signals import SIGNAL_ENV, prepare_signal_file, signal_prompt
 from .run_usage import _parse_json_records
 
 TERMINAL_TITLE_SEPARATOR = " — "
@@ -716,6 +717,8 @@ def _launch_preference_args(session, env=None):
 
 def _build_launch_spec(session, cwd=None, env_override=None, initial_prompt=None, capture_transcript=True):
     _validate_initial_prompt(initial_prompt)
+    if session.get("signal_path") and session["provider"] == PROVIDER_CLAUDE:
+        initial_prompt = signal_prompt(initial_prompt)
     cwd = cwd or os.getcwd()
     env_override = env_override or {}
     env = {**os.environ, **env_override}
@@ -997,6 +1000,8 @@ def _validate_initial_prompt(initial_prompt, label="initial_prompt"):
 
 def _build_headless_launch_spec(session, cwd=None, env_override=None, initial_prompt=None):
     _validate_initial_prompt(initial_prompt)
+    if session.get("signal_path") and session["provider"] != PROVIDER_OLLAMA:
+        initial_prompt = signal_prompt(initial_prompt)
     cwd = cwd or os.getcwd()
     env = {**os.environ, **(env_override or {})}
     _shared_rtk_history(env)
@@ -1099,6 +1104,7 @@ def _headless_artifact_paths(session, run_id=None, attempt=1):
         "transcript_path": os.path.abspath(f"{prefix}.log"),
         "stdout_path": os.path.abspath(f"{prefix}.stdout.log"),
         "stderr_path": os.path.abspath(f"{prefix}.stderr.log"),
+        "signal_path": session.get("signal_path") or os.path.abspath(os.path.join(log_dir, f"cdx-run-{run_id}-signals", "signals.jsonl")),
     }
 
 
@@ -1258,23 +1264,29 @@ def _run_headless_provider_command(session, cwd=None, env_override=None, initial
 def _run_headless_provider_attempt(session, cwd=None, env_override=None, initial_prompt=None,
                                    timeout_seconds=None, spawn=None, run_id=None, budget_check=None, observation_home=None, attempt=1):
     spawn = spawn or subprocess.Popen
+    launch = session.get("launch") or {}
+    if launch.get("network_access") and session["provider"] not in (PROVIDER_CODEX, PROVIDER_CLAUDE):
+        raise CdxError("Network override is unsupported for this provider")
+    paths = _headless_artifact_paths(session, run_id=run_id, attempt=attempt)
+    try:
+        prepare_signal_file(paths["signal_path"])
+    except OSError as error:
+        raise CdxError(f"Unable to prepare run signal file: {error}") from error
     spec = _build_headless_launch_spec(
-        session,
+        {**session, "signal_path": paths["signal_path"]},
         cwd=cwd,
-        env_override=env_override,
+        env_override={**(env_override or {}), SIGNAL_ENV: paths["signal_path"]},
         initial_prompt=initial_prompt,
     )
-    launch = session.get("launch") or {}
-    if launch.get("network_access"):
-        if session.get("provider") == PROVIDER_CODEX and launch.get("isolate_workspace"):
-            # The outer sandbox owns the network; Codex's own sandbox is dropped below.
-            pass
-        elif session.get("provider") == PROVIDER_CODEX:
-            # Keep the workspace sandbox; append overrides before the prompt separator.
-            index = spec["args"].index("--") if "--" in spec["args"] else len(spec["args"])
-            spec["args"][index:index] = ["-c", 'sandbox_workspace_write.network_access=true', '-c', 'sandbox_workspace_write.writable_roots=["/cache", "/home/agent"]']
-        elif session.get("provider") != PROVIDER_CLAUDE:
-            raise CdxError("Network override is unsupported for this provider")
+    if session["provider"] == PROVIDER_CODEX and not launch.get("isolate_workspace") and launch.get("permission") not in ("review", "full"):
+        index = spec["args"].index("--") if "--" in spec["args"] else len(spec["args"])
+        if session.get("continue_run"):
+            index -= 2  # The global option belongs before the resume subcommand.
+        spec["args"][index:index] = ["--add-dir", os.path.dirname(paths["signal_path"])]
+    if launch.get("network_access") and session["provider"] == PROVIDER_CODEX and not launch.get("isolate_workspace"):
+        # Keep the workspace sandbox; append overrides before the prompt separator.
+        index = spec["args"].index("--") if "--" in spec["args"] else len(spec["args"])
+        spec["args"][index:index] = ["-c", 'sandbox_workspace_write.network_access=true', '-c', 'sandbox_workspace_write.writable_roots=["/cache", "/home/agent"]']
     if launch.get("isolate_workspace"):
         from pathlib import Path
 
@@ -1312,6 +1324,7 @@ def _run_headless_provider_attempt(session, cwd=None, env_override=None, initial
                 writable=launch.get("permission") != "review",
                 source=spec["options"]["env"], auth_home=observation_home or _get_auth_home(session),
                 provider=session.get("provider"),
+                signal_path=paths["signal_path"],
                 **({"observation_home": os.path.join(observation_home, "sessions")} if observation_home else {}),
                 conversation_home=launch.get("isolated_conversation_home", ""),
                 **({"ro_inputs": launch["ro_inputs"], "protected_paths": (_get_auth_home(session),)} if launch.get("ro_inputs") else {}),
@@ -1320,7 +1333,6 @@ def _run_headless_provider_attempt(session, cwd=None, env_override=None, initial
             raise CdxError(str(error)) from error
         spec.update(command=argv[0], args=argv[1:])
         spec["options"]["env"] = child_env
-    paths = _headless_artifact_paths(session, run_id=run_id, attempt=attempt)
     start_time = datetime.now(timezone.utc)
 
     def snapshot():

@@ -253,7 +253,7 @@ def gpu_passthrough() -> tuple[list[str], dict]:
 
 
 def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: bool = True,
-                    gpu: bool = False, source: dict | None = None, auth_home: str = "", provider: str = "", observation_home: str = "", ollama_relay: str = "", claude_token_stdin: bool = False, conversation_home: str = "", settings_paths: tuple[str, ...] = (), ro_inputs: dict | None = None, protected_paths: tuple[str, ...] = ()) -> tuple[list[str], dict]:
+                    gpu: bool = False, source: dict | None = None, auth_home: str = "", provider: str = "", observation_home: str = "", ollama_relay: str = "", claude_token_stdin: bool = False, conversation_home: str = "", settings_paths: tuple[str, ...] = (), ro_inputs: dict | None = None, protected_paths: tuple[str, ...] = (), signal_path: str = "") -> tuple[list[str], dict]:
     source = os.environ if source is None else source
     inputs = validate_ro_inputs(ro_inputs or {}, tree, source=source,
                                 protected_paths=(*protected_paths, *filter(None, (auth_home, observation_home, conversation_home))))
@@ -308,6 +308,9 @@ def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: 
     if not any(resolved.is_relative_to(p.resolve()) for p in paths if p.exists()):
         raise RuntimeError("Executable is outside the permitted toolchains: " + str(resolved))
     args += ["--bind", str(CACHE), "/cache", "--bind" if writable else "--ro-bind", str(tree), str(tree)]
+    if signal_path:
+        env["CDX_SIGNAL_FILE"] = "/tmp/cdx-signals.jsonl"
+        args += ["--bind", signal_path, env["CDX_SIGNAL_FILE"]]
     for name, path in inputs.items():
         destination = "/opt/inputs/" + name.lower()
         args += ["--ro-bind", path, destination]

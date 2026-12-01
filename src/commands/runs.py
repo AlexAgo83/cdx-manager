@@ -1,4 +1,4 @@
-"""Run domain commands: run, runs, run-status, run-report, run-tail, select, schema.
+"""Run domain commands: run, runs, run-status, run-report, run-tail, run-signals, select, schema.
 
 Split out of cli_commands.py. Moved verbatim; re-exported by cli_commands.
 """
@@ -19,6 +19,7 @@ from ..cli_args import (
     RUNS_USAGE,
     _parse_run_args,
     _parse_run_id_json_args,
+    _parse_run_signals_args,
     _parse_run_tail_args,
     _parse_runs_args,
     _parse_schema_args,
@@ -66,6 +67,7 @@ from ..run_failover import (
     looks_model_at_capacity,
 )
 from ..run_registry import RunRegistry, build_code_review_report, final_message, selection_stats
+from ..run_signals import SIGNAL_ENV, prepare_signal_file
 from ..run_usage import cost_fields, empty_usage, estimate_cost, extract_run_conversation_id, extract_run_observation, token_prices
 from ..session_ranking import FACTOR_DESCRIPTIONS, USABLE_AVAILABLE_THRESHOLD, rank_sessions, selection_policy
 from ..status_view import _now_timestamp, _parse_reset_timestamp, _priority_reset_timestamp
@@ -351,8 +353,13 @@ def _spawn_provider_background_run(run_session, prompt, artifacts, ctx, cwd):
     # would hand the CLI print-only flags without `--print` and have the launch
     # rejected.
     ensure_trusted(run_session, cwd, env=ctx.get("env"))
+    signal_path = artifacts["signal_path"]
+    try:
+        prepare_signal_file(signal_path)
+    except OSError as error:
+        raise CdxError(f"Unable to prepare run signal file: {error}") from error
     spec = _build_launch_spec(
-        run_session, cwd=cwd, env_override=ctx.get("env"),
+        {**run_session, "signal_path": signal_path}, cwd=cwd, env_override={**(ctx.get("env") or {}), SIGNAL_ENV: signal_path},
         initial_prompt=prompt, capture_transcript=False,
     )
     argv = [spec["command"], "--bg"] + list(spec["args"])
@@ -550,13 +557,28 @@ def handle_run_tail(rest, ctx):
     ))
     return 0
 
+def handle_run_signals(rest, ctx):
+    run_id, since = _parse_run_signals_args(rest)
+    registry = _run_registry(ctx)
+    run = registry.get(run_id)
+    if not run:
+        _write_json(ctx, _json_failure("run-signals", "run_not_found", f"Unknown run: {run_id}"))
+        return 1
+    signals = registry.observe_signals(run)
+    _write_json(ctx, _json_success("run-signals", "Run signals loaded.", run_id=run_id, signals=signals[since:]))
+    return 0
+
+
 def handle_run_status(rest, ctx):
     parsed = _parse_run_id_json_args(rest, RUN_STATUS_USAGE)
     _reconcile_background_runs(ctx)
-    run = _run_registry(ctx).get(parsed["run_id"], activity_idle_seconds=stall_idle_seconds(ctx["env"]))
+    registry = _run_registry(ctx)
+    run = registry.get(parsed["run_id"], activity_idle_seconds=stall_idle_seconds(ctx["env"]))
     if not run:
         _write_json(ctx, _json_failure("run-status", "run_not_found", f"Unknown run: {parsed['run_id']}"))
         return 1
+    signals = registry.observe_signals(run)
+    run.update(signal_count=len(signals), last_signal=signals[-1] if signals else None)
     _write_json(ctx, _json_success("run-status", "Run loaded.", run=run))
     return 0
 
@@ -933,6 +955,10 @@ def handle_run(rest, ctx):
         # registry record and truncating its stdout/stderr/transcript files.
         artifacts = parsed.pop("_artifacts", None) or _headless_artifact_paths(run_session, run_id=detached_run_id)
         run_id = artifacts["run_id"]
+        previous_artifacts = (previous or {}).get("artifacts") or {}
+        artifacts["signal_path"] = previous_artifacts.get("signal_path") or os.path.abspath(
+            os.path.join(ctx["service"]["base_dir"], "run-signals", f"cdx-run-{run_id}", "signals.jsonl")
+        )
         if parsed.get("isolate_workspace") and not parsed.get("remote"):
             cwd = os.path.realpath(cwd)
             if not parsed.get("continue_run"):
@@ -955,6 +981,7 @@ def handle_run(rest, ctx):
                 "transcript_path": artifacts.get("transcript_path"),
                 "stdout_path": artifacts.get("stdout_path"),
                 "stderr_path": artifacts.get("stderr_path"),
+                "signal_path": artifacts["signal_path"],
             },
             label=parsed.get("label"),
             max_parallel=max_parallel,
@@ -975,7 +1002,7 @@ def handle_run(rest, ctx):
             launch = None
             # A provider's own background agent has no cdx process watching it,
             # so nothing could fail it over; --failover keeps the in-house child.
-            if not parsed.get("budget") and not parsed.get("continue_run") and not parsed.get("isolate_workspace") and not parsed.get("network_access") and not parsed.get("failover") and supports_native_background(
+            if not parsed.get("remote") and not parsed.get("budget") and not parsed.get("continue_run") and not parsed.get("isolate_workspace") and not parsed.get("network_access") and not parsed.get("failover") and supports_native_background(
                 run_session.get("provider"),
                 env=ctx.get("env"),
                 spawn_sync=ctx.get("spawn_text"),
@@ -1017,6 +1044,7 @@ def handle_run(rest, ctx):
         capacity_retries = 0
         while True:
             attempt += 1
+            run_session["signal_path"] = artifacts["signal_path"]
             registry.record_attempt(run_id, _headless_artifact_paths(run_session, run_id=run_id, attempt=attempt))
             baseline = None
             if parsed.get("continue_run") and (run_session["provider"] == "codex" or parsed.get("budget")):
