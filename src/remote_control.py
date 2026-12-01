@@ -25,6 +25,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 
 from .claude_channel import sanitize_sender
@@ -186,6 +187,8 @@ class Endpoint:
         self.extra = extra or {}
         self.secret = secrets.token_urlsafe(32)
         self.requests = queue.Queue()
+        self.restart = None
+        self._restart_lock = threading.Lock()
         self.status_fn = status_fn or (lambda: {})
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.bind(("127.0.0.1", 0))
@@ -209,12 +212,18 @@ class Endpoint:
         return self
 
     def __exit__(self, *exc):
+        self._stopped.set()
+        with self._restart_lock:
+            if self.restart:
+                try:
+                    self.restart.close()
+                except OSError:
+                    pass
         for sig, handler in self._handlers.items():
             try:
                 signal.signal(sig, handler)
             except (ValueError, OSError, TypeError):  # TypeError: a handler set outside Python
                 pass
-        self._stopped.set()
         try:
             self._server.close()
         except OSError:
@@ -236,6 +245,14 @@ class Endpoint:
             except OSError:
                 pass
         return False
+
+    def next_request(self, timeout):
+        request = self.requests.get(timeout=timeout)
+        if request["op"] == "restart_ready":
+            raise request["restart"].ready(request["handoff"])
+        if request.get("restart") and time.monotonic() >= request["restart"].deadline:
+            return None
+        return request
 
     def _serve(self):
         while not self._stopped.is_set():
@@ -259,6 +276,19 @@ class Endpoint:
             op = request.get("op")
             if op == "status":
                 _reply(conn, {"ok": True, **self.status_fn()})
+            elif op == "restart":
+                from .restart import RestartRequest, _timeout
+
+                try:
+                    with self._restart_lock:
+                        if self._stopped.is_set():
+                            raise CdxError("The launch is closing.")
+                        restart = RestartRequest(self, _timeout(request.get("seconds")))
+                        status = restart.start()
+                        self.restart = restart
+                    _reply(conn, {"ok": True, "restart": status})
+                except (CdxError, OSError) as error:
+                    _reply(conn, {"ok": False, "error": str(error)})
             elif op == "send" and isinstance(request.get("text"), str) and request["text"].strip():
                 message = {"op": "send", "text": request["text"]}
                 sender = sanitize_sender(request.get("from"))
@@ -292,7 +322,7 @@ def _reply(conn, payload):
         pass
 
 
-def request(base_dir, name, op, text=None, timeout=10, pid=None, *, sender=None):
+def request(base_dir, name, op, text=None, timeout=10, pid=None, *, sender=None, seconds=None):
     """The client side used by `cdx send`."""
     _, info = resolve_endpoint(base_dir, name, pid)
     if not info:
@@ -305,6 +335,8 @@ def request(base_dir, name, op, text=None, timeout=10, pid=None, *, sender=None)
         payload["text"] = text
     if sender is not None:
         payload["from"] = sender
+    if seconds is not None:
+        payload["seconds"] = seconds
     try:
         with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as conn:
             conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))

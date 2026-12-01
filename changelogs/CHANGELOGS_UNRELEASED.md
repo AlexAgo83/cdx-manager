@@ -1,5 +1,10 @@
 # Unreleased
 
+## Restart a live session with a handoff
+
+- Add `cdx restart <name>` to request a handoff over remote control, wait for the corresponding turn to complete, and open a fresh conversation in the same terminal, profile and working directory.
+- Keep the original launch running after an empty reply or timeout. Return immediately by default, support blocking with `--wait`, and report the last outcome with `--status --json`.
+
 ## Run activity and stalls
 
 - Report `last_activity_at`, `stalled` and `stall_reason` in `cdx run-status --json` and `cdx runs --json` for local and SSH worker runs. Track changes in a bounded stdout tail, ignore lock-wait messages, and flag idle runs or runs exceeding three times their kind's recent successful median duration.

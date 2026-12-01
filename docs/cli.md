@@ -35,6 +35,8 @@
 | `cdx last [--json]` | Launch the most recent existing session from launch history |
 | `cdx resume <name> [--conversation <id>] [--json]` | Resume the provider-native conversation for a session using the named command form; `--conversation` reopens that exact conversation and refuses with `conversation_not_found` if the profile has no such transcript |
 | `cdx send <name> [--pid PID] ([--from LABEL] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
+| `cdx restart <name> [--pid PID] [--timeout SECONDS] [--wait] [--json]` | Ask a live remote-controlled launch for a handoff, then start a fresh conversation. |
+| `cdx restart <name> --status [--json]` | Show the last restart for the session. |
 | `cdx vision [--set SESSION\|--fallback S1,S2,...\|--clear\|--status\|--resolve] [--json]` | Assign or resolve the interactive supervisor. See [Vision](sessions-and-notifications.md#vision) for selection order and JSON output. |
 | `cdx can-resume <name> [--conversation <id>] [--json]` | Check whether a session supports native resume without launching the provider; `--conversation` checks that exact conversation and reports `resumable: false` with `conversation_not_found` instead of falling back to the most recent one |
 | `cdx sessions [--all] --json` | Interactive sessions launched through cdx that are still running (`session`, `provider`, `pid`, `cwd`, `started_at`, `conversation_id`, `profile_dir`, `transcripts_dir`, `processes`); `--all` adds idle enabled accounts so any account's directories can be resolved |
@@ -915,6 +917,29 @@ choice; elsewhere press Enter once. Antigravity keeps the TUI and stream-json sw
 
 See [remote control validation](remote-control-validation.md) for CI evidence
 and exact authenticated live-check commands on Linux, macOS and Windows.
+
+## Restart with a handoff
+
+Run `cdx restart work` from another terminal while the `work` profile is open
+with remote control enabled. CDX asks the agent to finish or pause safely and
+summarize the goal, verified work, remaining work, decisions, pitfalls and next
+step. CDX watches the selected launch's event log for that turn to finish.
+Use `--pid PID` to select a specific launcher or Codex TUI, as with `cdx send`.
+
+Once CDX receives a non-empty finished reply, it stops the original launch and
+opens a fresh conversation in its terminal, using the same profile and working
+directory. The handoff becomes the first message, with an instruction to verify
+it against the workspace before acting. Leave the original terminal open. For
+Antigravity, handoff delivery uses the usual TUI-to-stream-json switch.
+
+The command returns as soon as the restart is queued. Use `--wait` to wait for
+the outcome, or check `cdx restart work --status --json` later. The default reply
+deadline is 20 minutes. Set `--timeout SECONDS` to change it. A timeout or empty
+reply leaves the original launch running, and `--wait` exits with an error.
+JSON output puts the record in `restart`, with `state` (`waiting`,
+`relaunching`, `completed` or `failed`), `started_at`, `handoff_at`,
+`finished_at`, `old_pid`, `new_pid` and `reason`. Completion means the
+replacement's remote-control endpoint is available.
 
 ## MCP server
 

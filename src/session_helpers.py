@@ -54,6 +54,7 @@ RESERVED_SESSION_NAMES = {
     "ready",
     "repair",
     "reset",
+    "restart",
     "resume",
     "ren",
     "rename",

@@ -80,6 +80,7 @@ from .config import PROVIDER_OLLAMA
 from .errors import CdxError
 from .mcp_server import handle_mcp
 from .remote_control import handle_send
+from .restart import RESTART_USAGE, handle_restart
 from .retro import handle_retro
 from .session_service import create_session_service
 from .status_view import (
@@ -160,6 +161,7 @@ _COMMAND_HANDLERS = {
     "add": handle_add,
     "agents": handle_agents,
     "send": handle_send,
+    "restart": handle_restart,
     "cp": handle_copy,
     "clean": handle_clean,
     "config": handle_config,
@@ -285,6 +287,7 @@ def _print_help(use_color=False):
         f"  {_style('cdx rescue [<session>] [--to <target>] [--yes] [--dry-run] [--json]', '36', use_color)}",
         f"  {_style('cdx retro [--limit N] [--json]', '36', use_color)}",
         f"  {_style('cdx handoff <name> [--json]', '36', use_color)}",
+        f"  {_style(RESTART_USAGE.removeprefix('Usage: '), '36', use_color)}",
         f"  {_style('cdx handoff <source> <target> [--source-conversation ID | --source-native-transcript PATH | --source-transcript PATH] [--json]', '36', use_color)}",
         f"  {_style('cdx add [provider] <name> [--model MODEL] [--json]', '36', use_color)}",
         f"  {_style('cdx cp <source> <dest> [--json]', '36', use_color)}",
