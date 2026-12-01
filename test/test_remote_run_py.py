@@ -228,6 +228,13 @@ class RemoteCommandTests(CliTestBase):
         for action in ('run-status', 'run-report', 'run-tail'):
             output = self.make_io()
             assert main([action, result['run_id'], '--json'], self.make_run_ctx(output, service)) == 0
+            payload = json.loads(output['stdout'].getvalue())
+            if action == 'run-status':
+                assert payload['run']['last_activity_at'] is not None
+                assert not payload['run']['stalled']
+            if action == 'run-tail':
+                assert payload['stdout_path'] == record['artifacts']['stdout_path']
+                assert payload['lines']
         persisted = out['stdout'].getvalue() + (self.directory / 'argv').read_text()
         for path in pathlib.Path(service['base_dir']).rglob('*'):
             if path.is_file() and path.name != 'auth.json':

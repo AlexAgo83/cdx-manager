@@ -545,7 +545,15 @@ The payload carries `detached: true`, `run_id`, `pid`, and the artifact paths �
 
 Authentication is still resolved before the launch returns, so a login problem surfaces synchronously rather than silently in the background.
 
-**Watch a run in progress.** `cdx run-status` reports only running/succeeded/failed; `run-tail` shows what the run is actually doing:
+**Watch a run in progress.** Both `cdx run-status <run_id> --json` and the rows of `cdx runs --json` include:
+
+- `last_activity_at`, a UTC timestamp or `null` until meaningful stdout is observed. cdx fingerprints the last 100 kB of stdout and ignores lines starting with “waiting for lock” or “waiting for test lock”, regardless of case. An unchanged log keeps its previous timestamp even if its modification time advances. cdx timestamps a detected change from the log's modification time, falling back to the observation time if content changed with an unchanged or older modification time. Progress and wait messages written between the same two polls can share a timestamp.
+- `stalled` and `stall_reason`. A running run gets `no_activity` after more than 900 seconds since its last activity or, before any output, since it started. Set `CDX_RUN_STALL_IDLE_SECONDS` to a positive number of seconds in the polling environment to change this threshold. Invalid values use the default.
+- A running run gets `duration_exceeded` when its elapsed time exceeds three times the median positive duration of retained successful runs of the same `--kind` that finished in the last three days. Without matching history, only the idle rule applies. If both rules match, `no_activity` takes precedence. Finished runs report `stalled: false` and `stall_reason: null`.
+
+Both local and SSH worker runs use the controller-side stdout that `run-tail` reads. Experimental provider-native background runs use the start time for the idle rule because their output goes to a provider transcript.
+
+`run-tail` shows the raw output:
 
 ```bash
 cdx run-tail <run_id> --lines 50 --json
