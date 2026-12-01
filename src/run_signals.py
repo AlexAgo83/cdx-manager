@@ -10,10 +10,12 @@ SIGNAL_ENV = "CDX_SIGNAL_FILE"
 SIGNAL_READ_BYTES = 1 << 20
 SIGNAL_TEXT_CHARS = 2000
 SIGNAL_LEVELS = ("blocked", "warning", "question")
+# Plain words only: on Windows the prompt crosses cmd.exe, where | & < > ^ % and quotes are shell syntax
+# (the earlier "blocked|warning|question" made cmd run "warning" as a command).
 SIGNAL_INSTRUCTION = (
     'For a problem you cannot solve alone (such as a missing tool, a resource busy for a long time, or ambiguous instructions), '
-    'append a JSON line {"level":"blocked|warning|question","text":"..."} to the path in $CDX_SIGNAL_FILE '
-    '(choose one level), then keep working on what you can or end with a blocked result.'
+    'append one JSON line to the file named by the CDX_SIGNAL_FILE environment variable, with two keys: level, one of '
+    'blocked, warning or question, and text, a short explanation. Then keep working on what you can or end with a blocked result.'
 )
 
 
