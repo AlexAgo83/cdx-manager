@@ -111,12 +111,13 @@ cdx unset work --max-parallel
 
 `--max-parallel` accepts an integer from 0 to 5 and stores `launch.max_parallel`
 next to `priority` and `policy`. Zero excludes the profile from automatic
-missions. An absent value adds no profile-specific ceiling: the scheduling
-client applies its own rule. Existing configurations need no migration.
-`cdx unset work --all` also removes the limit.
+missions. `cdx select` caps the provider's declared capacity at this value.
+Providers without a declaration have one slot per profile. An absent value
+uses the provider's capacity. `cdx unset work --all` also removes the limit.
 
-The scheduling client is responsible for enforcing this metadata. It is
-separate from the existing per-command `cdx run --max-parallel` limit.
+The profile capacity applies to automatic selection and is separate from the
+existing global `cdx run --max-parallel` limit. See
+[How cdx picks a session](cli.md#how-cdx-picks-a-session).
 `cdx --json` (also `cdx ls --json`) includes the optional field in each
 session's `launch` object; `cdx status --json` exposes `max_parallel` on each
 row (`null` when absent). `cdx show` is an alias for `cdx config` and displays

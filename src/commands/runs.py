@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 
+from ..claude_refresh import _refresh_claude_sessions
 from ..cli_args import (
     RUN_REPORT_USAGE,
     RUN_STATUS_USAGE,
@@ -25,7 +26,7 @@ from ..cli_args import (
     cdx_schema,
 )
 from ..cli_helpers import API_SCHEMA_VERSION, _json_failure, _json_success, _write_json
-from ..config import split_extra_args
+from ..config import PROVIDER_CLAUDE, PROVIDER_OLLAMA, split_extra_args
 from ..errors import CdxError
 from ..fs_utils import atomic_write
 from ..interactive_usage import MATCH_CONVERSATION_ID, MEASURED_KEYS, extract_interactive_usage, usage_delta
@@ -53,7 +54,7 @@ from ..provider_runtime import (
     _run_headless_provider_command,
     with_requested_conversation,
 )
-from ..quota_provenance import trusted_available_pct
+from ..quota_provenance import quota_snapshot, trusted_available_pct
 from ..remote_run import preflight, run_remote
 from ..run_command import read_run_prompt, run_cdx_error_code, run_launch_payload, run_result_payload
 from ..run_failover import (
@@ -63,20 +64,27 @@ from ..run_failover import (
     failover_reason,
     looks_model_at_capacity,
 )
-from ..run_registry import RunRegistry, build_code_review_report, final_message
+from ..run_registry import RunRegistry, build_code_review_report, final_message, selection_stats
 from ..run_usage import cost_fields, empty_usage, estimate_cost, extract_run_conversation_id, extract_run_observation, token_prices
-from ..session_ranking import FACTOR_DESCRIPTIONS, rank_sessions, selection_policy
-from ..status_view import _now_timestamp, _priority_reset_timestamp
+from ..session_ranking import FACTOR_DESCRIPTIONS, USABLE_AVAILABLE_THRESHOLD, rank_sessions, selection_policy
+from ..status_view import _now_timestamp, _parse_reset_timestamp, _priority_reset_timestamp
+
+RUN_QUOTA_PROBE_TIMEOUT_SECONDS = 5
 
 
 def handle_select(rest, ctx):
     parsed = _parse_select_args(rest)
+    rejected = []
     selected = _select_headless_session(
         ctx,
         parsed["provider"],
         min_reasoning_effort=parsed["min_reasoning_effort"],
         require_ready=parsed["require_ready"],
         force_refresh=parsed["refresh"],
+        exclude=parsed["exclude"],
+        min_available=parsed["min_available"],
+        avoid_provider=parsed["avoid_provider"],
+        rejected=rejected,
     )
     # Derived from the ranking rather than written by hand: the previous
     # literal omitted the reasoning-effort tie-break and described a candidate
@@ -93,6 +101,7 @@ def handle_select(rest, ctx):
             min_reasoning_effort=parsed["min_reasoning_effort"],
             require_ready=parsed["require_ready"],
             selection_policy=policy,
+            rejected=rejected,
         ))
         return 1
     session = selected["session"]
@@ -109,6 +118,9 @@ def handle_select(rest, ctx):
         reasoning_effort=row.get("reasoning_effort"),
         priority=row.get("priority"),
         available_pct=trusted_available_pct(row),
+        required_available_pct=row.get("required_available_pct"),
+        running_runs=row["running_runs"],
+        capacity=row["capacity"],
         auth_status=row.get("auth_status"),
     ))
     return 0
@@ -126,6 +138,26 @@ def _selection_reason(decision):
 
 def _run_registry(ctx):
     return RunRegistry(ctx["service"]["base_dir"])
+
+
+def _read_run_quota(ctx, session):
+    name = session["name"]
+    provider = session["provider"]
+    if provider == PROVIDER_OLLAMA:
+        return None
+    service = ctx["service"]
+    try:
+        if provider == PROVIDER_CLAUDE:
+            _refresh_claude_sessions(
+                service, ctx.get("refresh_fn"), target_names={name}, force=True,
+                probe_timeout_seconds=RUN_QUOTA_PROBE_TIMEOUT_SECONDS,
+            )
+        row = service["get_status_row"](
+            name, force_refresh=True, status_timeout_seconds=RUN_QUOTA_PROBE_TIMEOUT_SECONDS,
+        )
+        return quota_snapshot(row)
+    except (CdxError, OSError):
+        return None
 
 DETACHED_RUN_ID_ENV = "CDX_RUN_ID"
 
@@ -392,9 +424,7 @@ def _reconcile_background_runs(ctx):
     """
     registry = _run_registry(ctx)
     try:
-        pending = [run for run in registry.list(limit=50)
-                   if run.get("status") == "running"
-                   and run.get("background_path") == BACKGROUND_PATH_PROVIDER]
+        pending = [run for run in registry.list(running=True) if run.get("background_path") == BACKGROUND_PATH_PROVIDER]
     except Exception:
         return
     if not pending:
@@ -424,6 +454,7 @@ def _reconcile_background_runs(ctx):
             registry.finish(
                 run["run_id"],
                 status=status,
+                quota_end=_read_run_quota(ctx, session),
                 final_payload={
                     "usage": outcome["usage"],
                     "usage_model": outcome["usage_model"],
@@ -769,6 +800,7 @@ def handle_run(rest, ctx):
     registry = None
     run_id = None
     selection_row = None
+    registered = False
     # pop, not get: the variable is consumed once. Left in the environment it is
     # inherited by the provider process, and any nested `cdx run` the agent
     # itself makes would claim this same run_id — deleting this run's registry
@@ -788,15 +820,14 @@ def handle_run(rest, ctx):
             if session.get("enabled", True) is False:
                 raise CdxError(f"Session is disabled: {parsed['name']}", code="session_disabled")
         else:
+            rejected = []
             selected = _select_headless_session(
                 ctx,
                 parsed["provider"],
                 min_reasoning_effort=parsed["reasoning_effort"],
                 require_ready=True,
-                # Cached by default: refreshing would make every auto-selected
-                # run pay for a provider probe. `--refresh` is there for callers
-                # that would rather pay than choose on stale data.
                 force_refresh=parsed.get("refresh", False),
+                rejected=rejected,
             )
             if not selected:
                 _write_json(ctx, _json_failure(
@@ -805,6 +836,7 @@ def handle_run(rest, ctx):
                     "No suitable session found.",
                     launcher="cdx",
                     provider=parsed["provider"],
+                    rejected=rejected,
                 ))
                 return 1
             session = selected["session"]
@@ -849,10 +881,9 @@ def handle_run(rest, ctx):
         from ..project_identity import resolve_project
 
         project = parsed.get("continued_project") or resolve_project(cwd, parsed.get("project"))
-        if detached_run_id:
-            previous = _run_registry(ctx).get(detached_run_id)
-            if previous:
-                project = {"project": previous.get("project"), "project_source": previous.get("project_source", "unknown")}
+        previous = _run_registry(ctx).get(detached_run_id) if detached_run_id else None
+        if previous:
+            project = {"project": previous.get("project"), "project_source": previous.get("project_source", "unknown")}
         parsed.update(project)
         prompt = read_run_prompt(parsed, stdin=ctx.get("prompt_stdin"))
         _consume_detached_prompt_file(parsed, detached_run_id)
@@ -933,7 +964,11 @@ def handle_run(rest, ctx):
             conversation_id=(run_session.get("conversation") or {}).get("id") if run_session["provider"] == "claude" or parsed.get("continue_run") else None,
             launch=run_session.get("launch"),
             reasoning_effort=_launch_power(run_session),
+            quota_start=previous["quota_start"] if previous and "quota_start" in previous else _read_run_quota(ctx, run_session),
+            session_capacity=selection_row.get("capacity") if selection_row else None,
         )
+        quota_session = run_session
+        registered = True
         if parsed.get("detach"):
             # Delegate where the installed CLI can both start a background
             # agent and report on it; fall back to the in-house launcher
@@ -1115,7 +1150,9 @@ def handle_run(rest, ctx):
                         env_override=ctx.get("env"), stdin_is_tty=False, behavior="launch",
                         signal_emitter=ctx.get("signal_emitter"), trust_local_credentials=False,
                     )
-                    registry.migrate(run_id, session=run_session["name"], provider="codex", reason="model_at_capacity")
+                    registry.migrate(run_id, session=run_session["name"], provider="codex", reason="model_at_capacity",
+                                     session_capacity=selection_row.get("capacity"))
+                    quota_session = run_session
                 continue
             if run_info.get("returncode") == 0 or not parsed.get("failover"):
                 break
@@ -1165,11 +1202,14 @@ def handle_run(rest, ctx):
                 session=run_session["name"],
                 provider=run_session.get("provider"),
                 reason=reason,
+                session_capacity=selection_row.get("capacity"),
             )
+            quota_session = run_session
             # The successor is a different account with its own auth, so the
             # context the task built so far travels with it as the prompt.
             prompt = _failover_prompt(prompt, attempted)
         ok = run_info.get("returncode") == 0
+        quota_end = _read_run_quota(ctx, quota_session)
         if ok:
             final_payload = run_result_payload(
                 API_SCHEMA_VERSION, True, parsed, run_session, run_info=run_info,
@@ -1182,6 +1222,7 @@ def handle_run(rest, ctx):
                 final_payload=final_payload,
                 run_info=run_info,
                 task_report=task_report,
+                quota_end=quota_end,
             )
             _write_json(ctx, final_payload)
             return 0
@@ -1194,7 +1235,7 @@ def handle_run(rest, ctx):
         elif failover_error_code == "capacity_recovery_exhausted":
             message = "Codex model capacity recovery exhausted its retry, model, or profile budget."
         elif failover_error_code == "failover_exhausted":
-            message = f"Every eligible session was rate limited: {', '.join(attempted)}."
+            message = f"No eligible successor after rate limits on: {', '.join(attempted)}."
         elif failover_error_code == "failover_limit_reached":
             message = f"Failover stopped after {MAX_FAILOVER_TRANSITIONS} transitions: {', '.join(attempted)}."
         elif run_info.get("provider_error"):
@@ -1227,6 +1268,7 @@ def handle_run(rest, ctx):
             run_info=run_info,
             error=final_payload.get("error"),
             task_report=build_code_review_report(run_id, final_payload) if parsed.get("kind") == "code-review" else None,
+            quota_end=quota_end,
         )
         _write_json(ctx, final_payload)
         return error.exit_code or 1
@@ -1264,7 +1306,7 @@ def handle_run(rest, ctx):
             selection_row=selection_row,
         )
         final_payload["recovery_events"] = locals().get("recovery_events", [])
-        if registry and run_id:
+        if registered:
             registry.finish(
                 run_id,
                 # A cancelled run is neither a task failure nor a timeout, and a
@@ -1273,6 +1315,7 @@ def handle_run(rest, ctx):
                 final_payload=final_payload,
                 run_info=run_info,
                 error=final_payload.get("error"),
+                quota_end=_read_run_quota(ctx, quota_session),
             )
         _write_json(ctx, final_payload)
         return error.exit_code
@@ -1291,19 +1334,29 @@ def _record_capacity_recovery(ctx, registry, run_id, event, run_info, events):
 
 def _select_headless_session(
     ctx, provider, min_reasoning_effort=None, require_ready=False, force_refresh=False, exclude=None,
+    min_available=USABLE_AVAILABLE_THRESHOLD, avoid_provider=None, rejected=None,
 ):
-    """The best session for a headless run, using the one shared ranking.
-
-    Returns the winning session with its status row and why it won, or None if
-    no candidate survived the filters. `exclude` drops sessions a failover has
-    already tried, which is the only selection input failover adds - the
-    ranking itself is untouched.
-    """
+    """Apply the same automatic selection rules to select, run and failover."""
     excluded = set(exclude or ())
+    _reconcile_background_runs(ctx)
+    service = ctx["service"]
     sessions_by_name = {
-        session["name"]: session for session in ctx["service"]["list_sessions"]()
+        session["name"]: session for session in service["list_sessions"]()
     }
-    rows = ctx["service"]["get_status_rows"](force_refresh=force_refresh)
+    refresh_names = {
+        name for name, session in sessions_by_name.items()
+        if name not in excluded and (provider is None or session["provider"] == provider)
+    }
+    if force_refresh:
+        claude_names = {name for name in refresh_names if sessions_by_name[name]["provider"] == PROVIDER_CLAUDE}
+        if claude_names:
+            _refresh_claude_sessions(service, ctx.get("refresh_fn"), target_names=claude_names, force=True,
+                                     probe_timeout_seconds=RUN_QUOTA_PROBE_TIMEOUT_SECONDS)
+    rows = service["get_status_rows"](force_refresh=force_refresh, refresh_names=refresh_names)
+    rows = [
+        {**row, "last_used_ts": _parse_reset_timestamp(row.get("last_launched_at")) or float("-inf")}
+        for row in rows if row["session_name"] in sessions_by_name
+    ]
     ordered, decision = rank_sessions(
         rows,
         _now_timestamp(),
@@ -1311,14 +1364,15 @@ def _select_headless_session(
         provider=provider,
         require_ready=require_ready,
         min_reasoning_effort=min_reasoning_effort,
+        stats=selection_stats(_run_registry(ctx).list(limit=None)),
+        exclude=excluded,
+        min_available=min_available,
+        avoid_provider=avoid_provider,
+        rejected=rejected,
     )
-    for row in ordered:
-        name = row.get("session_name")
-        if name in excluded:
-            continue
-        session = sessions_by_name.get(name)
-        if session:
-            return {"session": session, "row": row, "decision": decision}
+    if ordered:
+        row = ordered[0]
+        return {"session": sessions_by_name[row["session_name"]], "row": row, "decision": decision}
     return None
 
 

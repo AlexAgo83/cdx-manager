@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from .config import PROVIDER_OLLAMA
 
 DEFAULT_QUOTA_FRESHNESS_SECONDS = 600
+DEFAULT_RUN_COST = 10
 QUOTA_PROBE_TIMEOUT_SECONDS = 60
 SOURCES = {"codex_rate_limits", "claude_probe", "claude_statusline", "cache", "unknown"}
 WINDOW_FIELDS = {"5h": "remaining_5h_pct", "weekly": "remaining_week_pct"}
@@ -107,3 +108,48 @@ def mark_quota_unavailable(row, reason, limit):
 
 def trusted_available_pct(row):
     return row.get("available_pct") if row.get("quota_fresh", True) is True else None
+
+
+def quota_snapshot(row):
+    resets = {"5h": "reset_5h_at_iso", "weekly": "reset_week_at_iso"}
+    return {
+        name: {
+            "remaining_pct": row[field],
+            "reset_at": row.get(resets[name]),
+            **(row.get("quota_windows") or {}).get(name, {}),
+        }
+        for name, field in WINDOW_FIELDS.items()
+        if row.get(field) is not None
+    }
+
+
+def measured_run_cost(run):
+    before, after = run.get("quota_start"), run.get("quota_end")
+    started = _observation_time(run.get("started_at"))
+    if not isinstance(before, dict) or not isinstance(after, dict) or not before:
+        return None
+    if before.keys() != after.keys() or not started or run.get("quota_overlap") or len(run.get("occupancies") or []) > 1:
+        return None
+    costs = []
+    for window in before:
+        first, last = before[window], after[window]
+        if not isinstance(first, dict) or not isinstance(last, dict):
+            return None
+        if first.get("availability") != "measured" or last.get("availability") != "measured":
+            return None
+        first_at = _observation_time(first.get("observed_at"))
+        last_at = _observation_time(last.get("observed_at"))
+        reset_at = str(first.get("reset_at") or "")
+        reset = _observation_time(reset_at) if "T" in reset_at else None
+        # A re-read of the same observation or a date-only reset cannot
+        # establish a measured change within one quota window.
+        if (not first_at or not last_at or not reset or reset != _observation_time(last.get("reset_at"))
+                or not first_at < last_at < reset or last_at < started):
+            return None
+        first_pct, last_pct = first.get("remaining_pct"), last.get("remaining_pct")
+        if not all(isinstance(pct, (int, float)) and 0 <= pct <= 100 for pct in (first_pct, last_pct)):
+            return None
+        if last_pct > first_pct:
+            return None
+        costs.append(first_pct - last_pct)
+    return max(costs)

@@ -61,7 +61,7 @@
 | `cdx notify` | Internal provider hook target for agent alerts and agent state; use `cdx set <name> --notify on` or `--agent-state on` to enable it |
 | `cdx agents [--max-age-hours N] [--json]` | Each session's last known agent state (working, waiting, done, failed, limit, ended), waiting first; records older than N hours (default 24) are dropped. See [Agent state](sessions-and-notifications.md#agent-state) |
 | `cdx next [--json] [--refresh]` | Select the best next assistant using the same priority logic as `cdx status` |
-| `cdx select --provider PROVIDER [--min-reasoning-effort minimal\|low\|medium\|high\|xhigh] [--min-power minimal\|low\|medium\|high\|xhigh] [--require-ready] [--refresh] --json` | Select a suitable session for headless automation |
+| `cdx select [--provider PROVIDER] [--min-reasoning-effort minimal\|low\|medium\|high\|xhigh] [--min-power minimal\|low\|medium\|high\|xhigh] [--require-ready] [--refresh] [--exclude a,b] [--min-available N] [--avoid-provider PROVIDER] --json` | Select a suitable session for headless automation |
 | `cdx run [session] --cwd PATH (--prompt-file PATH\|--prompt TEXT\|--prompt-file -) [--provider PROVIDER] [--model MODEL] [--kind assistant\|code-review\|retro] [--reasoning-effort minimal\|low\|medium\|high\|xhigh] [--power minimal\|low\|medium\|high\|xhigh] [--permission MODE] [--timeout-seconds N] [--budget USD] [--extra-args 'ARGS'] [--label TEXT] [--max-parallel N] [--continue-run RUN_ID] [--detach] [--failover] [--refresh] --json` | Run one headless task and return a stable JSON result; `--detach` returns the `run_id` at launch without waiting, `--failover` continues the task on the next account when this one hits its rate limit (with `--detach` too: the detached cdx child applies it and the run's `occupancies` record each move), `--prompt-file -` reads the prompt from stdin, `--label` names the run in `cdx runs`, `--max-parallel N` (default `CDX_MAX_RUNS`; unset, invalid, 0 or negative means no limit) refuses to start with `too_many_runs` when N runs are already running, `--kind` (default `assistant`) labels the run record and `code-review` adds a review report to its final payload |
 | `cdx run-report <run_id> --json` | Full report, transcript metadata, and final payload for a run; `final_message` is the run's last assistant message, read from Claude's `result` envelope or Codex's last `agent_message` (null when neither exists) |
 | `cdx run-status <run_id> --json` | Status of one run by id |
@@ -458,31 +458,64 @@ cdx stats --since 7d --json
 cdx stats work
 ```
 
-`cdx select` exposes the same session selection logic directly:
+### How cdx picks a session
+
+Use `cdx select --json` to pick a profile for automatic work. Omit
+`--provider` to consider all providers, or use `--exclude a,b` to skip
+specific profiles. For an independent review, `--avoid-provider` prefers
+another provider when priorities tie.
 
 ```bash
 cdx select --provider codex --min-reasoning-effort low --require-ready --json
+cdx select --exclude previous-profile --avoid-provider codex --min-available 20 --json
 ```
 
-### How cdx picks a session
+Automatic selection excludes disabled or logged-out profiles, profiles with
+a policy other than `use`, and profiles at their run capacity. Capacity is
+one run per profile unless the provider declares a higher capacity.
+`cdx set <name> --max-parallel N` can lower that capacity, and zero rules
+out the profile. `--require-ready` also requires confirmed authentication
+where the provider uses an authentication check.
 
-`cdx select`, `cdx run --provider`, `cdx next`, the `cdx status` recommendation, and `cdx ready` all use one ranking. They used to use two that disagreed, so the answer depended on which command you asked.
+Quota-bearing profiles need fresh measured quota under the same rule as
+`cdx status`. They need positive availability and at least the greater of
+`--min-available` (0–100 percent, default 5) and 1.5 times their mean run
+cost in quota percentage points. The default cost of 10 points requires 15%
+availability until the profile has three clean samples. A sample is the
+largest percentage drop across the measured windows, with matching windows
+and reset times at the start and end. The mean uses up to ten recent clean
+runs from the registry. Runs with reset windows, missing measurement
+evidence, overlapping runs on the same profile, or a switch to another
+profile do not contribute. Ollama has no quota windows and is evaluated on
+the other filters.
 
-**Candidate filters** exclude sessions before any ordering happens: disabled sessions, logged-out sessions (they cannot serve work), sessions of another provider when one is requested, sessions below a requested `--min-reasoning-effort`, and — when readiness is required — sessions with no availability left.
+Each `cdx run` attempts to capture `quota_start` and `quota_end` in the
+run registry. The snapshots include remaining percentages, measurement times
+and known reset times. Codex and Claude use their status probes, and
+Antigravity uses the latest status line reading. For provider-managed
+background runs, cdx reads the end snapshot when it detects completion.
 
-**Ordering** compares the remaining candidates factor by factor:
+Eligible sessions are sorted by higher configured priority, provider
+preference (when requested), included quota before paid credits, higher
+availability, earlier reset, and lower configured reasoning effort. Ties
+then prefer idle sessions, the least recently used session (including
+profiles never used), and finally alphabetical session name.
 
-1. **Usability** — usable now, then blocked with a known upcoming reset, then reset known, then nothing known.
-2. **Priority** — the `--priority` you set with `cdx set <name> --priority 0..100`, highest first.
-3. Then, for a session you can use now: **credits** (sessions *without* credits first, so included quota is spent before paid credits), **availability**, **reset time**. For a session you cannot use now the order is **reset time** first, then credits and availability — when you cannot use it, what matters is when it comes back.
-4. **Reasoning effort** — the lowest configured effort that still clears any requested floor, leaving stronger sessions free for work that needs them.
-5. **Session name**, so the order is deterministic.
+`cdx select --json` reports the code-derived `selection_policy` and the
+`deciding_factor` and `reason` that distinguish the top two candidates.
+On success it also reports `required_available_pct`, `running_runs` and `capacity`.
+If nothing qualifies, `rejected` lists each session, a reason code and a
+human-readable reason. Quota rejections include `quota_reason` or the
+available and required percentages, and capacity rejections include the
+running count and capacity. The policy summary can change as the ranking
+evolves.
 
-`--priority` ranks sessions *within* a usability class, never across one. A high-priority session with no quota left does not outrank a usable one: priority expresses which usable session to prefer, not a way to route work somewhere it will fail.
-
-`cdx select --json` reports `selection_policy` (built from the ranking itself, so it cannot describe an order the code does not apply) and `deciding_factor`/`reason`, naming the factor that actually separated the winner from the runner-up for that call — or reporting that it was the only candidate. Do not treat `selection_policy` as a stable identifier; it changes when the ranking changes, which is the point.
-
-`cdx run --provider` selects from cached status by default. Pass `--refresh` to fetch status first. When a session is auto-selected without any recorded availability, the run payload carries a `session_selected_without_status` warning — that is different from a session known to be low, and on a freshly imported or long-idle set of sessions it is the ordinary case.
+`cdx run --provider` and automatic failover use the same eligibility rules.
+Use `--refresh` to request a quota refresh before selection. A selection
+query does not reserve a slot. The registry checks capacity when a
+provider-selected run takes its slot. `cdx next`, `cdx status` and `cdx ready`
+share the ranking factors for recommendations and can show profiles waiting
+for a reset.
 
 ### Verifying provider flag mappings
 
@@ -967,8 +1000,8 @@ younger than the limit. A missing window can still accompany a fresh reading.
 An untrusted reading reports `quota_fresh: false` and a short English
 `quota_reason`, such as `5h measurement is 12 min old`. Providers without quota
 (Ollama) report `quota_fresh: null`. Use `quota_fresh` to decide whether to count
-the existing `available_pct` as measured capacity. `cdx select` ranks stale
-percentages as unknown, and `cdx vision --resolve` treats them as unknown usage.
+the existing `available_pct` as measured capacity. `cdx select` excludes profiles
+with stale percentages, and `cdx vision --resolve` treats them as unknown usage.
 Antigravity's separate status-line metadata retains its own semantics.
 
 `cdx status --fresh` re-measures stale or missing quota for enabled Codex and

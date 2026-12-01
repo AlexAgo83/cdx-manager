@@ -22,6 +22,7 @@ from .config import (
 )
 from .errors import CdxArgumentError, CdxError
 from .provider_runtime import _normalize_reasoning_effort
+from .session_ranking import USABLE_AVAILABLE_THRESHOLD
 from .session_service import _normalize_launch_settings
 
 STATUS_USAGE = "Usage: cdx status [--json] [--refresh|--cached|--fresh] [--timeout SECONDS] | cdx status --small|-s [--refresh|--cached|--fresh] [--timeout SECONDS] | cdx status <name> [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]"
@@ -48,7 +49,7 @@ LAST_USAGE = "Usage: cdx last [--json]"
 RESUME_USAGE = "Usage: cdx resume <name> [--project PATH] [--conversation <id>] [--on-busy fail|ask|allow] [--json]"
 CAN_RESUME_USAGE = "Usage: cdx can-resume <name> [--conversation <id>] [--json]"
 SESSIONS_USAGE = "Usage: cdx sessions [--all] --json"
-SELECT_USAGE = "Usage: cdx select --provider PROVIDER [--min-reasoning-effort minimal|low|medium|high|xhigh] [--min-power minimal|low|medium|high|xhigh] [--require-ready] [--refresh] --json"
+SELECT_USAGE = "Usage: cdx select [--provider PROVIDER] [--min-reasoning-effort minimal|low|medium|high|xhigh] [--min-power minimal|low|medium|high|xhigh] [--require-ready] [--refresh] [--exclude a,b] [--min-available N] [--avoid-provider PROVIDER] --json"
 NEXT_USAGE = "Usage: cdx next [--json] [--refresh]"
 RUN_USAGE = "Usage: cdx run [session] [--remote SSH_TARGET] [--remote-prefix COMMAND] (--cwd|--dir) PATH [--project PATH] (--prompt-file PATH|--prompt TEXT|--prompt-file -) [--provider PROVIDER] [--model MODEL] [--kind assistant|code-review|retro] [--reasoning-effort minimal|low|medium|high|xhigh] [--power minimal|low|medium|high|xhigh] [--permission review|default|auto|full|workspace-write|read-only|danger-full-access] [--network-access] [--isolate-workspace] [--gpu] [--ro-input NAME=PATH] [--timeout-seconds N] [--budget USD] [--extra-args 'ARGS'] [--label TEXT] [--max-parallel N] [--continue-run RUN_ID] [--detach] [--failover] [--refresh] --json"
 RUN_USAGE += "\nRemote Ollama generates text only; it is not an autonomous coding agent and does not edit the repository. Requires an installed worker model; no authentication."
@@ -407,22 +408,27 @@ def _parse_select_args(args):
         "--min-power": {"key": "min_power", "type": "str", "default": None},
         "--require-ready": {"key": "require_ready", "type": "bool", "default": False},
         "--refresh": {"key": "refresh", "type": "bool", "default": False},
+        "--exclude": {"key": "exclude", "type": "str", "default": ""},
+        "--min-available": {"key": "min_available", "type": "str", "default": USABLE_AVAILABLE_THRESHOLD},
+        "--avoid-provider": {"key": "avoid_provider", "type": "str", "default": None, "transform": lambda value: _parse_provider_filter(value, SELECT_USAGE)},
         "--json": {"key": "json", "type": "bool", "default": False},
     }, SELECT_USAGE)
-    if not parsed["provider"] or not parsed["json"]:
+    if not parsed["json"]:
         raise CdxError(SELECT_USAGE)
-    effort = _normalize_reasoning_effort(
+    try:
+        min_available = float(parsed["min_available"])
+    except ValueError as error:
+        raise CdxError("--min-available must be a percentage from 0 to 100.") from error
+    if not 0 <= min_available <= 100:
+        raise CdxError("--min-available must be a percentage from 0 to 100.")
+    parsed["min_available"] = min_available
+    parsed["exclude"] = [name.strip() for name in parsed["exclude"].split(",") if name.strip()]
+    parsed["min_reasoning_effort"] = _normalize_reasoning_effort(
         reasoning_effort=parsed["min_reasoning_effort"],
         power=parsed["min_power"],
         usage=SELECT_USAGE,
     ).get("reasoning_effort")
-    return {
-        "provider": parsed["provider"],
-        "min_reasoning_effort": effort,
-        "require_ready": parsed["require_ready"],
-        "refresh": parsed["refresh"],
-        "json": parsed["json"],
-    }
+    return parsed
 
 
 def _parse_next_args(args):
