@@ -7,7 +7,6 @@ worth keeping, each with where it belongs (memory, runbook, skill, CLAUDE.md).
 It changes nothing: `cdx retro` shows the reports, and the user decides.
 """
 
-import json
 import os
 import shutil
 import subprocess
