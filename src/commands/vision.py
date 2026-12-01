@@ -1,6 +1,6 @@
 import json
 import os
-from time import time
+from datetime import datetime, timezone
 
 from .. import remote_control
 from ..claude_refresh import _refresh_claude_sessions
@@ -8,8 +8,8 @@ from ..cli_args import _parse_flag_args
 from ..cli_helpers import _json_failure, _json_success, _write_json
 from ..errors import CdxError
 from ..fs_utils import atomic_write
+from ..quota_provenance import measurement_age, quota_freshness_seconds
 from ..run_registry import _registry_lock
-from ..session_status import _status_cache_ttl_seconds
 from ..status_view import _parse_reset_timestamp
 
 VISION_USAGE = "Usage: cdx vision [--set SESSION|--fallback S1,S2,...|--clear|--status|--resolve] [--json]"
@@ -81,19 +81,22 @@ def _usage_reason(ctx, session):
     except (CdxError, OSError):
         return "usage_unknown"
 
-    windows = row["quota_windows"]
-    now = time()
+    now = datetime.now(timezone.utc)
     if row.get("rate_limit_reached"):
-        observed = _parse_reset_timestamp(row.get("updated_at"))
-        if observed is not None and now - observed < _status_cache_ttl_seconds(row):
+        limit = service.get("quota_freshness_seconds", quota_freshness_seconds(ctx.get("env")))
+        age = measurement_age(row.get("updated_at"), now)
+        if age is not None and age < limit:
             return "out_of_usage"
 
+    if row.get("quota_fresh") is not True:
+        return "usage_unknown"
     remaining = []
-    for window, suffix in (("5h", "5h"), ("weekly", "week")):
+    for suffix in ("5h", "week"):
+        value = row.get(f"remaining_{suffix}_pct")
         reset_iso = row.get(f"reset_{suffix}_at_iso") or ""
         reset = _parse_reset_timestamp(reset_iso) if "T" in reset_iso else None
-        if windows[window]["availability"] == "measured" and (reset is None or reset > now):
-            remaining.append(row[f"remaining_{suffix}_pct"])
+        if value is not None and (reset is None or reset > now.timestamp()):
+            remaining.append(value)
     if 0 in remaining:
         return "out_of_usage"
     return "available" if remaining else "usage_unknown"

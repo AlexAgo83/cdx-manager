@@ -9,6 +9,7 @@ from .cli_render import (
     _style,
     _style_pct,
 )
+from .quota_provenance import trusted_available_pct
 from .session_ranking import rank_sessions
 from .session_status import reset_iso
 
@@ -263,7 +264,7 @@ def _priority_instruction(row, position):
 
 
 def _priority_needs_refresh(row):
-    available = row.get("available_pct")
+    available = trusted_available_pct(row)
     if available is None or available > PRIORITY_EMPTY_AVAILABLE_THRESHOLD:
         return False
     _label, is_past = _priority_reset_info(row)
@@ -271,7 +272,7 @@ def _priority_needs_refresh(row):
 
 
 def _priority_reason(row):
-    available = row.get("available_pct")
+    available = trusted_available_pct(row)
     if available is None:
         return "status unknown"
     if available > PRIORITY_EMPTY_AVAILABLE_THRESHOLD:

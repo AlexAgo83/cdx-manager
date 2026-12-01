@@ -69,9 +69,9 @@
 | `cdx runs [--limit N] [--since 7d\|today\|DATE] [--running] --json` | List recent runs; `--since` returns every run completed after the cursor and ignores `--limit`; `--running` returns every run still running, uncapped. A run's `kind` is one of the values `cdx schema --json` lists under `enums.kind` |
 | `cdx schema --json` | Publish the enums, mutually-exclusive argument groups, and error codes programmatic callers should validate against |
 | `cdx stats [name] [--since 7d\|today\|DATE] [--from DATE] [--to DATE] [--by session\|project\|model\|day] [--json]` | Aggregate launch counts, duration, and known token usage by session, for headless and interactive runs alike. `--by project` groups runs by the recorded canonical source repository (labelled by the shortest distinguishing path suffix; `project` in JSON holds the canonical identity, `session_name` the display label, and `-` explicitly means unknown), `--by model` by the model that served them (same totals, same pricing; default `session`). PROV. lists every provider a row saw, such as `claude+codex`. Without a session filter it also prints what rtk saved over the period (`rtk` in JSON), read with `rtk gain` from `RTK_DB_PATH` when set, else the shared history, and the older per-profile ones. |
-| `cdx status [--json] [--refresh\|--cached] [--timeout SECONDS]` | Show token usage table for all sessions; empty credits, block, and reset columns are omitted; `--cached` skips live provider probes and returns only stored status; Claude rows also report the auth type (`setup-token` or `full-login`) in a TYPE column and as `auth_type` in JSON. |
-| `cdx status --small [--refresh\|--cached] [--timeout SECONDS]` / `cdx status -s [--refresh\|--cached] [--timeout SECONDS]` | Show compact token usage table without provider, blocking quota, credits, and updated columns |
-| `cdx status <name> [--json] [--refresh\|--cached] [--timeout SECONDS]` | Show detailed usage breakdown for one session; `--cached` avoids live provider refreshes |
+| `cdx status [--json] [--refresh\|--cached\|--fresh] [--timeout SECONDS]` | Show token usage table for all sessions; empty credits, block, and reset columns are omitted; `--cached` skips live provider probes and returns only stored status; `--fresh` refreshes stale quota readings; Claude rows also report the auth type (`setup-token` or `full-login`) in a TYPE column and as `auth_type` in JSON. |
+| `cdx status --small [--refresh\|--cached\|--fresh] [--timeout SECONDS]` / `cdx status -s [--refresh\|--cached\|--fresh] [--timeout SECONDS]` | Show compact token usage table without provider, blocking quota, credits, and updated columns |
+| `cdx status <name> [--json] [--refresh\|--cached\|--fresh] [--timeout SECONDS]` | Show detailed usage breakdown for one session |
 | `cdx tray status [--json] [--refresh] [--beat]` | Emit the tray snapshot: one icon state, one line per enabled session, and how fresh each figure is. Reads stored status by default; `--refresh` is the only path that probes a provider; `--beat` also records a heartbeat, as `cdx tray heartbeat` does, which is how a companion claims alert delivery |
 | `cdx tray launch [--json]` | Start the installed tray companion, detached. Reports `tray_companion_not_installed` when nothing is recorded, or `tray_companion_missing` when the recorded companion is gone. `CDX_TRAY_BIN` points it at a locally built one |
 | `cdx tray stop [--json]` | Ask the running companion to stop using the existing `companion.pid` record and update stop protocol. Wait up to ten seconds without killing it. Reports whether it was running and stopped, or no running companion was found (including a stale PID). JSON includes `was_running`, `stopped`, `applied`, and a `reason` when it did not stop; a live companion that cannot stop also produces `tray_companion_stop_pending`. Uses the current environment's per-user instance record, shared across `CDX_HOME` values; it does not change autostart. |
@@ -237,7 +237,7 @@ Most commands use a shared stderr JSON envelope for errors whenever `--json` is 
   "ok": false,
   "error": {
     "code": "invalid_usage",
-    "message": "Usage: cdx status [--json] [--refresh|--cached] [--timeout SECONDS] | ...",
+    "message": "Usage: cdx status [--json] [--refresh|--cached|--fresh] [--timeout SECONDS] | ...",
     "exit_code": 1
   }
 }
@@ -959,13 +959,27 @@ percentage, reset and timestamp fields. Each window contains:
   `rate_limits_read_failed`, `missing_rate_limits`, `codex_cli_not_found`,
   `missing_auth_home`, `probe_failed`). Provider error bodies are not copied.
 
-Freshness thresholds match the existing cache TTLs: Codex **300 seconds**,
-Claude **600 seconds**, and other providers **60 seconds** for these generic
-window fields. Provider-specific fields such as Antigravity's quota freshness
-retain their existing semantics. Missing windows remain `null`, never an
-assumed 0% or 100%. On a failed refresh, existing cached percentages and reset
-times remain available for compatibility, but the new availability is
-`unavailable` with the failure reason and the original observation time.
-Transient read errors describe the current command; `--cached` evaluates the
-stored evidence and authentication state without making a new read attempt.
-Reset times describe the quota window, not when it was measured.
+The JSON envelope reports `quota_freshness_seconds`, which defaults to **600**.
+Set `CDX_QUOTA_FRESHNESS_SECONDS` to a positive number of seconds to override it.
+Each quota-bearing row reports `quota_fresh: true` only if at least one window
+has a numeric percentage and every window with a percentage is measured and
+younger than the limit. A missing window can still accompany a fresh reading.
+An untrusted reading reports `quota_fresh: false` and a short English
+`quota_reason`, such as `5h measurement is 12 min old`. Providers without quota
+(Ollama) report `quota_fresh: null`. Use `quota_fresh` to decide whether to count
+the existing `available_pct` as measured capacity. `cdx select` ranks stale
+percentages as unknown, and `cdx vision --resolve` treats them as unknown usage.
+Antigravity's separate status-line metadata retains its own semantics.
+
+`cdx status --fresh` re-measures stale or missing quota for enabled Codex and
+Claude profiles that are not marked logged out. Antigravity quota comes from
+its status line. The first caller refreshes under a lock in the cdx state
+directory. Concurrent callers wait up to 60 seconds and re-read saved status.
+Each provider probe has a 60-second timeout, which `--timeout SECONDS` can
+shorten. A timed-out probe terminates its process group. `--cached` reads stored
+evidence only, and `--refresh` requests a probe regardless of age. These three
+flags are mutually exclusive.
+
+On a failed refresh, the existing numbers and reset times still describe the
+cached reading. The corresponding windows are unavailable for that command
+and retain their original observation times.

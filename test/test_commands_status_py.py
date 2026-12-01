@@ -755,7 +755,7 @@ class StatusCommandTests(CliTestBase):
                 "reset_5h_at": "Apr 16 02:21",
                 "reset_week_at": "Apr 17 10:10",
                 "reset_at": "Apr 17",
-                "updated_at": "2026-04-15T10:00:00+00:00",
+                "updated_at": datetime.now().astimezone().isoformat(),
             }
 
         status_io = self.make_io()
@@ -1310,12 +1310,10 @@ class StatusCommandTests(CliTestBase):
             "remaining_5h_pct": 95,
             "remaining_week_pct": 95,
             "credits": 453,
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
         service["record_status"]("regular", {
             "remaining_5h_pct": 80,
             "remaining_week_pct": 80,
-            "updated_at": "2026-04-15T09:00:00+00:00",
         })
 
         status_io = self.make_io()
@@ -1339,12 +1337,10 @@ class StatusCommandTests(CliTestBase):
             "remaining_5h_pct": 95,
             "remaining_week_pct": 95,
             "credits": 453,
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
         service["record_status"]("regular", {
             "remaining_5h_pct": 80,
             "remaining_week_pct": 80,
-            "updated_at": "2026-04-15T09:00:00+00:00",
         })
 
         next_io = self.make_io()
@@ -1395,12 +1391,10 @@ class StatusCommandTests(CliTestBase):
         service["record_status"]("low", {
             "remaining_5h_pct": 5,
             "remaining_week_pct": 80,
-            "updated_at": "2026-04-15T10:01:00+00:00",
         })
         service["record_status"]("usable", {
             "remaining_5h_pct": 6,
             "remaining_week_pct": 80,
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
 
         status_io = self.make_io()
@@ -1431,21 +1425,18 @@ class StatusCommandTests(CliTestBase):
             "remaining_week_pct": 6,
             "reset_5h_at": later.astimezone().isoformat(),
             "reset_week_at": later.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
         service["record_status"]("work2", {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 69,
             "reset_5h_at": later.astimezone().isoformat(),
             "reset_week_at": later.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:01:00+00:00",
         })
         service["record_status"]("claude", {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 75,
             "reset_5h_at": future.astimezone().isoformat(),
             "reset_week_at": later.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:02:00+00:00",
         })
 
         status_io = self.make_io()
@@ -1473,7 +1464,6 @@ class StatusCommandTests(CliTestBase):
             "remaining_week_pct": 6,
             "reset_5h_at": later.astimezone().isoformat(),
             "reset_week_at": later.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
         service["record_status"]("credit", {
             "remaining_5h_pct": 99,
@@ -1481,14 +1471,12 @@ class StatusCommandTests(CliTestBase):
             "credits": 453,
             "reset_5h_at": later.astimezone().isoformat(),
             "reset_week_at": soon.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:01:00+00:00",
         })
         service["record_status"]("regular", {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 80,
             "reset_5h_at": later.astimezone().isoformat(),
             "reset_week_at": later.astimezone().isoformat(),
-            "updated_at": "2026-04-15T10:02:00+00:00",
         })
 
         status_io = self.make_io()
@@ -1516,21 +1504,18 @@ class StatusCommandTests(CliTestBase):
             "remaining_week_pct": 6,
             "reset_5h_at": "Apr 16 05:44",
             "reset_week_at": "Apr 18 00:08",
-            "updated_at": "2026-04-15T10:00:00+00:00",
         })
         service["record_status"]("work2", {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 69,
             "reset_5h_at": later_past.astimezone().isoformat(),
             "reset_week_at": "Apr 22 16:51",
-            "updated_at": "2026-04-15T10:01:00+00:00",
         })
         service["record_status"]("claude", {
             "remaining_5h_pct": 0,
             "remaining_week_pct": 75,
             "reset_5h_at": past.astimezone().isoformat(),
             "reset_week_at": "Apr 21 14:00",
-            "updated_at": "2026-04-15T10:02:00+00:00",
         })
 
         status_io = self.make_io()

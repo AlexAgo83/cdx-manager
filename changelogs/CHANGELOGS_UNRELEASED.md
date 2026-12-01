@@ -1,5 +1,10 @@
 # Unreleased
 
+## Quota freshness in status
+
+- Report `quota_fresh`, a reason when quota is untrusted, and the configurable 600-second freshness limit in status JSON. Use the same quota evidence in session selection and Vision resolution.
+- Add `cdx status --fresh` to refresh stale Codex and Claude readings under a shared state lock, with per-probe deadlines and process-group cleanup.
+
 ## Vision supervisor
 
 - Add `cdx vision` to assign a persistent interactive supervisor and resolve a live target using the holder, ordered fallbacks, and current quota. Include JSON reasons for the candidates checked.
@@ -59,7 +64,7 @@
 
 - Add `quota_windows.5h` and `quota_windows.weekly` to status JSON with `source`, per-profile/window ISO `observed_at`, `availability` (`measured`, `stale`, `unavailable`) and a nullable unavailable `reason`. Keep existing fields and reset times compatible.
 - Reuse the existing Codex rate-limit reader and Claude one-token probe without adding requests; distinguish login/read failures and missing windows without inventing percentages. Preserve older window timestamps during backfill.
-- Mark Codex evidence stale at 300 seconds and Claude evidence at 600 seconds (60 seconds for generic other-provider windows); unknown measurement times are stale. Cached evidence retains known provenance and never receives a new observation time.
+- Mark readings with unknown measurement times stale. Preserve the original provenance and observation time when reading cached evidence.
 
 ## Find and resume interactive sessions
 

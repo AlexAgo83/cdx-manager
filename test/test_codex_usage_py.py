@@ -1,8 +1,12 @@
 import json
 import queue
 import subprocess
+import sys
+import threading
+import time
 import unittest
 
+from src import codex_usage
 from src.codex_usage import (
     _format_reset_date,
     _get_window,
@@ -198,3 +202,32 @@ class CodexAuthLockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_quota_probe_kills_children_that_inherit_stdout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(codex_usage.shutil, "which", lambda *_args, **_kwargs: sys.executable)
+    (tmp_path / "app-server").write_text(
+        "import json, subprocess, sys\n"
+        "request = json.loads(input())\n"
+        "print(json.dumps({'id': request['id'], 'result': {}}), flush=True)\n"
+        "input()\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        "'import pathlib, time; pathlib.Path(\"inherited\").touch(); time.sleep(20)'])\n",
+        encoding="utf-8",
+    )
+    closed = threading.Event()
+    reader = codex_usage._reader_thread
+
+    def track_eof(stream, output):
+        reader(stream, output)
+        closed.set()
+
+    monkeypatch.setattr(codex_usage, "_reader_thread", track_eof)
+    started = time.monotonic()
+    report = fetch_codex_rate_limit_diagnostic({"authHome": str(tmp_path)}, timeout=3)
+
+    assert report["reason"] == "rate_limits_read_failed"
+    assert (tmp_path / "inherited").exists()
+    assert closed.wait(2)
+    assert time.monotonic() - started < 8

@@ -720,7 +720,7 @@ def _backfill_missing_fields(target, source):
             target[field] = source[field]
             name = {"remaining_5h_pct": "5h", "remaining_week_pct": "weekly"}.get(field)
             if name:
-                target.setdefault("quota_windows", {})[name] = (source.get("quota_windows") or quota_windows(source, "unknown"))[name]
+                target.setdefault("quota_windows", {})[name] = (source.get("quota_windows") or quota_windows(source, "unknown", limit=float("inf")))[name]
 
 
 def _record_timestamp_epoch(value):
@@ -792,7 +792,8 @@ def find_latest_status_artifact(
         else:
             score = 0
         parsed["updated_at"] = datetime.fromtimestamp(score, tz=timezone.utc).isoformat() if score else None
-        parsed["quota_windows"] = quota_windows(parsed, provider)
+        observed_at = datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat() if epoch is not None else None
+        parsed["quota_windows"] = quota_windows({**parsed, "updated_at": observed_at}, provider, limit=float("inf"))
         # Trust comes from the record producer, not conversational text.
         trusted = bool(candidate.get("trusted"))
         # Structured payloads carry no account identity, so the email guard

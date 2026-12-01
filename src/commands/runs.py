@@ -53,6 +53,7 @@ from ..provider_runtime import (
     _run_headless_provider_command,
     with_requested_conversation,
 )
+from ..quota_provenance import trusted_available_pct
 from ..remote_run import preflight, run_remote
 from ..run_command import read_run_prompt, run_cdx_error_code, run_launch_payload, run_result_payload
 from ..run_failover import (
@@ -107,7 +108,7 @@ def handle_select(rest, ctx):
         min_reasoning_effort=parsed["min_reasoning_effort"],
         reasoning_effort=row.get("reasoning_effort"),
         priority=row.get("priority"),
-        available_pct=row.get("available_pct"),
+        available_pct=trusted_available_pct(row),
         auth_status=row.get("auth_status"),
     ))
     return 0

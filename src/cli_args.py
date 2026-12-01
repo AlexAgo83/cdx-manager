@@ -24,7 +24,7 @@ from .errors import CdxArgumentError, CdxError
 from .provider_runtime import _normalize_reasoning_effort
 from .session_service import _normalize_launch_settings
 
-STATUS_USAGE = "Usage: cdx status [--json] [--refresh|--cached] [--timeout SECONDS] | cdx status --small|-s [--refresh|--cached] [--timeout SECONDS] | cdx status <name> [--json] [--refresh|--cached] [--timeout SECONDS]"
+STATUS_USAGE = "Usage: cdx status [--json] [--refresh|--cached|--fresh] [--timeout SECONDS] | cdx status --small|-s [--refresh|--cached|--fresh] [--timeout SECONDS] | cdx status <name> [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]"
 DOCTOR_USAGE = "Usage: cdx doctor [--severity OK|WARN|FAIL[,OK|WARN|FAIL...]] [--check-provider-flags] [--json]"
 DISK_USAGE = "Usage: cdx disk [profiles] [--candidates] [--json]"
 REPAIR_USAGE = "Usage: cdx repair [--dry-run] [--force] [--json]"

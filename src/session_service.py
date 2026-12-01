@@ -54,6 +54,7 @@ from .config import (
 )
 from .errors import CdxError
 from .fs_utils import remove_tree
+from .quota_provenance import quota_freshness_seconds
 from .session_backup import (  # noqa: F401  (re-exported for callers and tests)
     _FORCE_IMPORT_PRESERVED_PROFILE_PATHS,
     _auth_bundle_paths,
@@ -1120,6 +1121,7 @@ def create_session_service(options=None):
         "update_auth_state": partial(update_auth_state, store),
         "get_status_row": partial(get_status_row, store, base_dir, env, fetch_codex_status),
         "get_status_rows": partial(get_status_rows, store, base_dir, env, fetch_codex_status),
+        "quota_freshness_seconds": quota_freshness_seconds(env),
         "format_list_rows": partial(format_list_rows, store),
         "get_session_auth_home": partial(get_session_auth_home, base_dir),
         "get_session_root": partial(get_session_root, base_dir),

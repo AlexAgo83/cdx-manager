@@ -12,6 +12,7 @@ differ only in the options they pass and what they do with the result.
 """
 
 from .config import REASONING_EFFORT_VALUES
+from .quota_provenance import trusted_available_pct
 
 # Below this, a session has nothing useful left in its window.
 USABLE_AVAILABLE_THRESHOLD = 5
@@ -73,11 +74,11 @@ def reasoning_rank(value):
 def _is_usable_now(row):
     if row.get("rate_limit_reached"):
         return False
-    available = row.get("available_pct")
+    available = trusted_available_pct(row)
     return available is not None and available > USABLE_AVAILABLE_THRESHOLD
 
 
-def _usability_tier(row, now_ts, reset_timestamp_fn):
+def _usability_tier(row, now_ts, reset_ts):
     """Higher is better.
 
     Preserved from the recommendation ranking, which distinguished "blocked but
@@ -85,7 +86,6 @@ def _usability_tier(row, now_ts, reset_timestamp_fn):
     headless ranking flattened both into "unavailable", losing the distinction
     that makes `cdx next` useful.
     """
-    reset_ts = reset_timestamp_fn(row)
     if _is_usable_now(row):
         return USABLE_TIER
     if reset_ts is not None and reset_ts >= now_ts:
@@ -97,14 +97,14 @@ def _usability_tier(row, now_ts, reset_timestamp_fn):
 
 def _factor_values(row, now_ts, reset_timestamp_fn):
     """This row's value for each factor, already oriented so higher is better."""
-    reset_ts = reset_timestamp_fn(row)
-    available = row.get("available_pct")
+    reset_ts = reset_timestamp_fn(row) if row.get("quota_fresh", True) is True else None
+    available = trusted_available_pct(row)
     try:
         priority = int(row.get("priority") or 0)
     except (TypeError, ValueError):
         priority = 0
     return {
-        "usability": _usability_tier(row, now_ts, reset_timestamp_fn),
+        "usability": _usability_tier(row, now_ts, reset_ts),
         # Ranked inside a usability tier, never across one: a session that
         # cannot serve the request does not become the right choice by being
         # preferred. Priority expresses which usable session to favour.
@@ -209,7 +209,7 @@ def _row_has_availability(row):
         # The provider says this account cannot serve a task, whatever the
         # percentage windows read.
         return False
-    available = row.get("available_pct")
+    available = trusted_available_pct(row)
     if available is None:
         # Unknown is not the same as empty. Excluding it here would make a
         # never-probed session permanently unselectable; the caller warns
