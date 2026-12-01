@@ -44,8 +44,9 @@ def server_argv(command, port, token_file):
 def tui_args(args, port):
     # The update prompt would hold the TUI on a startup screen with no thread for
     # remote turns to land in; cdx updates Codex on its own schedule.
-    return [*args, "-c", "check_for_update_on_startup=false",
-            "--remote", f"ws://127.0.0.1:{port}", "--remote-auth-token-env", TOKEN_ENV]
+    split = args.index("--") if "--" in args else len(args)
+    return [*args[:split], "-c", "check_for_update_on_startup=false",
+            "--remote", f"ws://127.0.0.1:{port}", "--remote-auth-token-env", TOKEN_ENV, *args[split:]]
 
 
 def map_notification(message, buffers):
@@ -60,7 +61,12 @@ def map_notification(message, buffers):
         item = params.get("item") or {}
         if item.get("type") == "agentMessage":
             text = item.get("text") or "".join(buffers.pop(item.get("id"), []))
-            return ("assistant", {"text": text}) if text else None
+            fields = {"text": text}
+            if params.get("turnId"):
+                fields["turn_id"] = params["turnId"]
+            if item.get("phase"):
+                fields["phase"] = item["phase"]
+            return ("assistant", fields) if text else None
         return None
     if method == "turn/completed":
         turn = params.get("turn") or {}
@@ -149,16 +155,21 @@ class Client:
                     break
         return (best, True) if best else (unresumed, False)
 
-    def send(self, text, cwd, sender=None):
+    def send(self, text, cwd, sender=None, restart=None):
         subscribed = True
         if not self.thread_id:
             self.thread_id, subscribed = self.tui_thread(cwd)
         if not self.thread_id:
             raise NoThreadYet("the TUI has no thread loaded yet (still on a startup screen?)")
         self.log.append("queued", source="remote", prompt=text, **{"from": sender})
-        if sender:
+        if sender and not restart:
             text = f"[{sender}] {text}"
-        self.call("turn/start", {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]})
+        result = self.call("turn/start", {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]})
+        if restart:
+            turn_id = (result.get("turn") or {}).get("id")
+            if not turn_id:
+                raise RuntimeError("The handoff turn has no Codex turn ID.")
+            self.log.append("dispatched", source="remote", turn_id=turn_id, **{"from": sender})
         if not subscribed:
             self.log.append("working", source="remote")
             deadline = time.time() + 15
@@ -182,6 +193,8 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
 
     start_tui(port, token) -> Popen of the TUI attached with tui_args().
     """
+    from .restart import RestartReady
+
     log = EventLog(base_dir, name)
     token = secrets.token_urlsafe(32)
     token_file = os.path.join(state_dir(base_dir), f"{name}@{os.getpid()}.codex-token")
@@ -207,7 +220,7 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
             log.append("ready")
             while tui.poll() is None:
                 try:
-                    request = endpoint.requests.get(timeout=POLL_SECONDS)
+                    request = endpoint.next_request(timeout=POLL_SECONDS)
                 except queue.Empty:
                     request = None
                 if request:
@@ -215,10 +228,14 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
                 if not pending:
                     continue
                 current = pending[0]
+                restart = current.get("restart")
+                if restart and time.monotonic() >= restart.deadline:
+                    pending.pop(0)
+                    continue
                 try:
                     client = client or Client(port, token, log)
                     if current["op"] == "send":
-                        client.send(current["text"], cwd, sender=current.get("from"))
+                        client.send(current["text"], cwd, sender=current.get("from"), restart=restart)
                     else:
                         client.interrupt()
                     pending.pop(0)
@@ -226,12 +243,12 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
                     # The TUI is still on a startup screen (trust, update, hooks):
                     # keep the message until it opens its thread, within a bound.
                     if time.time() - current["since"] > THREAD_WAIT_SECONDS:
-                        log.append("failed", source="remote", reason=str(error))
+                        log.append("failed", source="remote", reason=str(error), **{"from": current.get("from")})
                         pending.pop(0)
                     else:
                         time.sleep(1)
                 except (RuntimeError, OSError, WebSocketClosed) as error:
-                    log.append("failed", source="remote", reason=str(error))
+                    log.append("failed", source="remote", reason=str(error), **{"from": current.get("from")})
                     pending.pop(0)
             log.append("ended", returncode=tui.returncode)
             return tui.returncode
@@ -243,7 +260,7 @@ def run(*, base_dir, name, cwd, codex_command, server_env, start_tui):
             except subprocess.TimeoutExpired:
                 tui.kill()
         log.append("ended", returncode=stop.returncode, signal=stop.signal)
-        return stop.returncode
+        return stop if isinstance(stop, RestartReady) else stop.returncode
     finally:
         if client:
             client.close()

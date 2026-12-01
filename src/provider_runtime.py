@@ -1854,7 +1854,7 @@ def _remote_antigravity_plan(session, action, cwd, env_override, base_dir):
             "args": _launch_config_args(session), "options": options}
 
 
-def _remote_codex_plan(session, action, cwd, env_override, base_dir):
+def _remote_codex_plan(session, action, cwd, env_override, base_dir, initial_prompt=None):
     """The unwrapped Codex TUI command for remote control, or None to launch as usual."""
     from .remote_control import remote_control_enabled
 
@@ -1862,8 +1862,10 @@ def _remote_codex_plan(session, action, cwd, env_override, base_dir):
             and action in ("launch", "resume") and _stream_is_tty(sys.stdin)):
         return None
     build = _build_resume_spec if action == "resume" else _build_launch_spec
-    raw = build(session, cwd=cwd, env_override=env_override, capture_transcript=False)
+    prompt = {"initial_prompt": initial_prompt} if action == "launch" else {}
+    raw = build(session, cwd=cwd, env_override=env_override, capture_transcript=False, **prompt)
     options = {key: value for key, value in raw.get("options", {}).items() if key in ("cwd", "env")}
+    options.setdefault("cwd", cwd or os.getcwd())
     return {"command": _native_command(raw["command"], options.get("env")), "args": list(raw["args"]),
             "options": options}
 
@@ -1908,7 +1910,9 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
             "returncode": returncode,
         }
 
-    codex_remote = _remote_codex_plan(session, action, cwd, env_override, remote_base_dir)
+    from .restart import RestartReady
+
+    codex_remote = _remote_codex_plan(session, action, cwd, env_override, remote_base_dir, initial_prompt)
     if codex_remote is not None:
         from . import remote_codex
 
@@ -1925,6 +1929,9 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
             base_dir=remote_base_dir, name=session["name"], cwd=cwd or os.getcwd(),
             codex_command=raw["command"], server_env=raw["options"].get("env"), start_tui=start_codex_tui,
         )
+        restart = returncode if isinstance(returncode, RestartReady) else None
+        if restart:
+            returncode = restart.returncode
         info = run_info(spec, returncode=returncode)
         if lifecycle_callback:
             lifecycle_callback("finished", info)
@@ -1932,7 +1939,7 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
             error = CdxError(f"{spec['label']} exited with code {returncode} for session {session['name']}")
             error.run_info = info
             raise error
-        return info
+        return {**info, "restart": restart} if restart else info
 
     remote = _remote_claude_plan(session, action, spec, cwd, env_override, remote_base_dir)
     agy_remote = None if remote else _remote_antigravity_plan(session, action, cwd, env_override, remote_base_dir)
@@ -2008,6 +2015,9 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
                     os.unlink(path)
                 except OSError:
                     pass
+        restart = returncode if isinstance(returncode, RestartReady) else None
+        if restart:
+            returncode = restart.returncode
         info = run_info(spec, returncode=returncode)
         if lifecycle_callback:
             lifecycle_callback("finished", info)
@@ -2015,7 +2025,7 @@ def _run_interactive_provider_process(session, action, spawn=None, cwd=None,
             error = CdxError(f"{spec['label']} exited with code {returncode} for session {session['name']}")
             error.run_info = info
             raise error
-        return info
+        return {**info, "restart": restart} if restart else info
 
     try:
         child = start_child(spec)

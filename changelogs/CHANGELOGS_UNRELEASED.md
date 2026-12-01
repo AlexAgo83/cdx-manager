@@ -1,5 +1,10 @@
 # Unreleased
 
+## Restart a live session with a handoff
+
+- Add `cdx restart <name>` to request a handoff over remote control, wait for the corresponding turn to complete, and open a fresh conversation in the same terminal, profile and working directory.
+- Keep the original launch running after an empty reply or timeout. Return immediately by default, support blocking with `--wait`, and report the last outcome with `--status --json`.
+
 ## Agent signals
 
 - Give headless agents a writable signal file via `CDX_SIGNAL_FILE`, including in isolated workspaces. Relay remote signals over the existing SSH run transport.

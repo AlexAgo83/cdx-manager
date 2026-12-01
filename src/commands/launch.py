@@ -411,6 +411,7 @@ def handle_launch(command, ctx, initial_prompt=None, resume=False, force_json=No
                 "run_id": runtime_run_id,
             })
         raise
+    restart = run_info.pop("restart", None)
     success_run_info = _attach_interactive_usage(
         session, {**run_info, "cwd": cwd}, ctx["service"]["get_launch_history"](session["name"], limit=None),
         baseline=(baseline_path, baseline),
@@ -427,13 +428,17 @@ def handle_launch(command, ctx, initial_prompt=None, resume=False, force_json=No
     })
     if not json_flag:
         ctx["out"](f"{_goodbye_line(session, success_run_info, ctx['use_color'])}\n")
-    if retro.start(session, cwd, success_run_info.get("provider_transcript_path"), env=ctx.get("env")) and not json_flag:
+    if not restart and retro.start(session, cwd, success_run_info.get("provider_transcript_path"), env=ctx.get("env")) and not json_flag:
         ctx["out"](f"{_dim('Session retro started; read it later with `cdx retro`', ctx['use_color'])}\n")
     if json_flag:
         extra = {"session": ctx["service"]["get_session"](session["name"]), "cwd": cwd, **project, "run_id": runtime_run_id}
         if capability:
             extra["resume"] = capability
         _write_json(ctx, _json_success("resume" if resume else "launch", message, warnings=warnings, **extra))
+    if restart:
+        from ..restart import launch_replacement
+
+        return launch_replacement(restart, session["name"], cwd, ctx, project_path=project_path)
     return 0
 
 

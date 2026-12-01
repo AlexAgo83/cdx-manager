@@ -207,25 +207,29 @@ class RemoteRun:
         except (OSError, TypeError):
             return "no error output"
 
-    def send(self, text):
-        self.log.append("working", source="remote", prompt=text)
+    def send(self, text, restart=None):
         self.out(f"\n› {text}\n")
         with self.lock:
-            if self.thinking:
-                self.waiting.append(text)
-                return
-            self.thinking = True
-        self._write(self.adapter.user_message(text))
+            self.waiting.append((text, restart))
+            if not self.thinking:
+                self._dispatch()
 
     def carry(self, texts):
         """Deliver messages a stopped run had not written yet, already logged and shown."""
-        texts = list(texts)
-        if not texts:
-            return
         with self.lock:
-            self.waiting.extend(texts[1:])
+            self.waiting.extend(texts)
+            self._dispatch()
+
+    def _dispatch(self):
+        while self.waiting:
+            text, restart = self.waiting.pop(0)
+            if restart and time.monotonic() >= restart.deadline:
+                continue
+            self.log.append("working", source="remote", prompt=text, **{"from": restart.sender if restart else None})
             self.thinking = True
-        self._write(self.adapter.user_message(texts[0]))
+            self._write(self.adapter.user_message(text))
+            return
+        self.thinking = False
 
     def interrupt(self):
         self.interrupted = True
@@ -253,10 +257,7 @@ class RemoteRun:
                 self.out(f"● {fields['text']}\n")
             elif kind in ("done", "interrupted", "failed"):
                 with self.lock:
-                    nxt = self.waiting.pop(0) if self.waiting else None
-                    self.thinking = nxt is not None
-                if nxt is not None:
-                    self._write(self.adapter.user_message(nxt))
+                    self._dispatch()
                 if kind != "done":
                     self.out(f"[cdx] remote turn {kind}\n")
 
@@ -296,6 +297,8 @@ def run_loop(*, base_dir, name, adapter, start_tui, remote_options, out=None, ke
     (tui_idle(), argv(), map_event(), user_message(), interrupt() and a
     conversation_id attribute that may stay None until the provider names it).
     """
+    from .restart import RestartReady
+
     out = out or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
     log = EventLog(base_dir, name)
     mode = {"value": "local"}
@@ -307,24 +310,26 @@ def run_loop(*, base_dir, name, adapter, start_tui, remote_options, out=None, ke
     child = run = None
     try:
         with Endpoint(base_dir, name, status_fn=status) as endpoint, (keys or KeyWatcher()) as watcher:
-            log.append("ready", conversation_id=adapter.conversation_id)
             resume = False
             while True:
                 # Local: the TUI owns the terminal until a message can take over.
                 mode["value"] = "local"
                 child = start_tui(resume)
+                if not resume:
+                    log.append("ready", conversation_id=adapter.conversation_id)
                 while True:
                     code = child.poll()
                     if code is not None and not pending:
                         log.append("ended", returncode=code)
                         return code
                     try:
-                        request = endpoint.requests.get(timeout=POLL_SECONDS)
+                        request = endpoint.next_request(timeout=POLL_SECONDS)
                     except queue.Empty:
                         request = None
                     if request and request["op"] == "send":
-                        pending.append(request["text"])
+                        pending.append(request)
                         log.append("queued", source="remote", prompt=request["text"])
+                    pending[:] = [item for item in pending if not item.get("restart") or time.monotonic() < item["restart"].deadline]
                     if pending and (code is not None or adapter.tui_idle()):
                         _stop_tui(child)
                         break
@@ -354,8 +359,8 @@ def run_loop(*, base_dir, name, adapter, start_tui, remote_options, out=None, ke
 
                 ends_on_interrupt = getattr(adapter, "interrupt_ends_run", False)
                 run = start_run()
-                for text in pending:
-                    run.send(text)
+                for request in pending:
+                    run.send(request["text"], restart=request.get("restart"))
                 pending.clear()
                 leaving = False
                 while True:
@@ -370,13 +375,13 @@ def run_loop(*, base_dir, name, adapter, start_tui, remote_options, out=None, ke
                         leaving = True
                         out("[cdx] Returning to the terminal after the current turn.\n")
                     try:
-                        request = endpoint.requests.get(timeout=POLL_SECONDS)
+                        request = endpoint.next_request(timeout=POLL_SECONDS)
                     except queue.Empty:
                         request = None
                     if request and request["op"] == "send":
                         if run.interrupted and ends_on_interrupt:
                             run = restart(run)
-                        run.send(request["text"])
+                        run.send(request["text"], restart=request.get("restart"))
                     elif request and request["op"] == "interrupt":
                         run.interrupt()
                         log.append("interrupt_requested", source="remote")
@@ -392,7 +397,7 @@ def run_loop(*, base_dir, name, adapter, start_tui, remote_options, out=None, ke
             if proc is not None:
                 _stop_tui(proc)
         log.append("ended", returncode=stop.returncode, signal=stop.signal)
-        return stop.returncode
+        return stop if isinstance(stop, RestartReady) else stop.returncode
 
 
 # --- Channel mode: messages enter the live TUI, which is never stopped ---------
@@ -492,33 +497,44 @@ def run_channel_loop(*, base_dir, name, adapter, start_tui, inbox, pane=None):
     def status():
         return {"mode": "channel", "pending": 0, "conversation_id": adapter.conversation_id}
 
-    with Endpoint(base_dir, name, status_fn=status) as endpoint:
-        log.append("ready", conversation_id=adapter.conversation_id)
-        child = start_tui(False)
-        if pane:
-            threading.Thread(target=confirm_dev_channel, args=(pane,), daemon=True).start()
-        while True:
-            code = child.poll()
-            path = path or adapter._transcript()
-            if path and os.path.exists(path):
-                with open(path, "rb") as handle:
-                    handle.seek(offset)
-                    chunk = handle.read()
-                complete = chunk[:chunk.rfind(b"\n") + 1]
-                offset += len(complete)
-                for kind, fields in channel_events(complete.decode("utf-8", "replace").splitlines(), state):
-                    log.append(kind, source="remote", **fields)
-            if code is not None:
-                log.append("ended", returncode=code)
-                return code
-            try:
-                request = endpoint.requests.get(timeout=POLL_SECONDS)
-            except queue.Empty:
-                continue
-            if request["op"] == "send":
-                sender = {"from": request["from"]} if "from" in request else {}
-                log.append("queued", source="remote", prompt=request["text"], **sender)
-                with open(inbox, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"text": request["text"], **sender}, ensure_ascii=False) + "\n")
-            elif request["op"] == "interrupt" and pane:
-                _tmux("send-keys", "-t", pane, "Escape")
+    from .restart import RestartReady
+
+    child = None
+    try:
+        with Endpoint(base_dir, name, status_fn=status) as endpoint:
+            child = start_tui(False)
+            log.append("ready", conversation_id=adapter.conversation_id)
+            if pane:
+                threading.Thread(target=confirm_dev_channel, args=(pane,), daemon=True).start()
+            while True:
+                code = child.poll()
+                path = path or adapter._transcript()
+                if path and os.path.exists(path):
+                    with open(path, "rb") as handle:
+                        handle.seek(offset)
+                        chunk = handle.read()
+                    complete = chunk[:chunk.rfind(b"\n") + 1]
+                    offset += len(complete)
+                    for kind, fields in channel_events(complete.decode("utf-8", "replace").splitlines(), state):
+                        log.append(kind, source="remote", **fields)
+                if code is not None:
+                    log.append("ended", returncode=code)
+                    return code
+                try:
+                    request = endpoint.next_request(timeout=POLL_SECONDS)
+                except queue.Empty:
+                    continue
+                if not request:
+                    continue
+                if request["op"] == "send":
+                    sender = {"from": request["from"]} if "from" in request else {}
+                    log.append("queued", source="remote", prompt=request["text"], **sender)
+                    with open(inbox, "a", encoding="utf-8") as handle:
+                        handle.write(json.dumps({"text": request["text"], **sender}, ensure_ascii=False) + "\n")
+                elif request["op"] == "interrupt" and pane:
+                    _tmux("send-keys", "-t", pane, "Escape")
+    except LaunchTerminated as stop:
+        if child is not None:
+            _stop_tui(child)
+        log.append("ended", returncode=stop.returncode, signal=stop.signal)
+        return stop if isinstance(stop, RestartReady) else stop.returncode
