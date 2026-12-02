@@ -1153,6 +1153,10 @@
     "v0.28.1": {
       "github_tarball_sha256": "3fbff2a37f2c1e747a84bc73e1f01d3357dbe56fa9304c23a5615e90918afa7a",
       "github_zip_sha256": "a396d8f86652613d80c2d21bf87d2884bca0940a74eb46e7af1d643b25d8e475"
+    },
+    "v0.29.0": {
+      "github_tarball_sha256": "ed420a24bec02af5643d305e50b3d18bef735234e10bd2322e191c19fcc6ac2d",
+      "github_zip_sha256": "84a2ba2fc1787cdde04eca2b2998eb778b4a4260ec510d4a62699f7c2fe90539"
     }
   }
 }
