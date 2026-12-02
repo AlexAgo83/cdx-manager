@@ -41,7 +41,8 @@ SET_USAGE = "Usage: cdx set <name>|--sessions all|a,b|--provider PROVIDER [--pow
 UNSET_USAGE = "Usage: cdx unset <name>|--sessions all|a,b|--provider PROVIDER (--power|--reasoning-effort|--permission|--fast|--rtk|--logics|--notify|--agent-state|--status-line|--notify-preview|--scrub-env|--shared-memory|--retro|--auto-trust-folder|--auto-trust-hooks|--codex-update-prompt|--policy|--model|--fallback-model|--budget|--extra-args|--priority|--max-parallel|--all) [--json]"
 SETTING_ALIAS_USAGE = "Usage: cdx power|perm|fast|model <name|all|provider:PROVIDER|a,b> <value|default> [--json]"
 CONFIG_USAGE = ("Usage: cdx config <name> [--json] | "
-                "cdx config <name> (handoff on|off | handoff-threshold 1..100) [--json]")
+                "cdx config <name> (handoff on|off | handoff-threshold 1..100) [--json] | "
+                "cdx config send-uploads <dir> [--json]")
 CONFIGS_USAGE = "Usage: cdx configs [--json]"
 HISTORY_USAGE = "Usage: cdx history [name] [--cwd PATH] [--interactive] [--limit N] [--summary] [--since 7d|today|DATE] [--from DATE] [--to DATE] [--json]"
 STATS_USAGE = "Usage: cdx stats [name] [--since 7d|today|DATE] [--from DATE] [--to DATE] [--by session|project|model|day] [--json]"
@@ -394,6 +395,8 @@ def _parse_config_args(args):
     names = parsed["names"]
     if len(names) == 1:
         return {"name": names[0], "json": parsed["json"]}
+    if len(names) == 2 and names[0] == "send-uploads":
+        return {"send_uploads": names[1], "json": parsed["json"]}
     if len(names) == 3 and names[1] in ("handoff", "handoff-threshold"):
         return {"name": names[0], "json": parsed["json"], "settings": {names[1].replace("-", "_"): names[2]}}
     raise CdxError(CONFIG_USAGE)

@@ -643,6 +643,16 @@ def _active_session_names(ctx):
 
 def handle_config(rest, ctx):
     parsed = _parse_config_args(rest)
+    if "send_uploads" in parsed:
+        from ..send_uploads import configure_uploads
+
+        directory = configure_uploads(ctx["service"]["base_dir"], parsed["send_uploads"], ctx["cwd"])
+        message = f"Send upload directory set to {directory}."
+        if parsed["json"]:
+            _write_json(ctx, _json_success("config", message, send_upload_dir=directory))
+        else:
+            ctx["out"](message + "\n")
+        return 0
     session = ctx["service"]["get_session"](parsed["name"])
     if not session:
         raise CdxError(

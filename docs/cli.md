@@ -25,6 +25,7 @@
 | `cdx disable <name> [--json]` | Disable a session without deleting it; disabled sessions stay visible and cannot launch |
 | `cdx enable <name> [--json]` | Re-enable a disabled session |
 | `cdx config <name> [--json]` | Show persistent launch settings for a session |
+| `cdx config send-uploads <dir> [--json]` | Set the shared upload directory for `cdx send --file` |
 | `cdx configs [--json]` | Show persistent launch settings for all sessions in one table |
 | `cdx power\|perm\|fast\|model <name\|all\|provider:PROVIDER\|a,b> <value\|default> [--json]` | Shortcut commands for setting or clearing one launch setting |
 | `cdx set <name>\|--sessions all\|a,b\|--provider PROVIDER [--power minimal\|low\|medium\|high\|xhigh] [--permission review\|default\|auto\|full] [--fast on\|off] [--rtk on\|off] [--logics on\|off] [--notify on\|off] [--agent-state on\|off] [--notify-preview on\|off] [--scrub-env on\|off] [--shared-memory on\|off] [--retro on\|off] [--auto-trust-folder on\|off] [--auto-trust-hooks on\|off] [--codex-update-prompt on\|off] [--policy use\|ask-first\|never] [--model MODEL] [--fallback-model MODEL[,MODEL...]] [--budget USD] [--extra-args 'ARGS'] [--priority 0..100] [--json]` | Persist launch settings for one or more sessions |
@@ -34,7 +35,7 @@
 | `cdx history backfill-models [--dry-run \| --apply] [--json]` | Recover missing historical usage models from evidence tied to each run; defaults to a read-only preview |
 | `cdx last [--json]` | Launch the most recent existing session from launch history |
 | `cdx resume <name> [--conversation <id>] [--json]` | Resume the provider-native conversation for a session using the named command form; `--conversation` reopens that exact conversation and refuses with `conversation_not_found` if the profile has no such transcript |
-| `cdx send <name> [--pid PID] ([--from LABEL] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
+| `cdx send <name> [--pid PID] ([--from LABEL] [--file PATH ...] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Repeat `--file PATH` to attach files. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
 | `cdx restart <name> [--pid PID] [--timeout SECONDS] [--wait] [--json]` | Ask a live remote-controlled launch for a handoff, then start a fresh conversation. |
 | `cdx restart <name> --status [--json]` | Show the last restart for the session. |
 | `cdx config <name> handoff on\|off` | Toggle automatic handoff for a Claude profile. |
@@ -935,6 +936,28 @@ choice; elsewhere press Enter once. Antigravity keeps the TUI and stream-json sw
 
 See [remote control validation](remote-control-validation.md) for CI evidence
 and exact authenticated live-check commands on Linux, macOS and Windows.
+
+## Send files to a session
+
+Set the upload directory once, then put each `--file PATH` before the message.
+Choose a directory that the chat front end can read.
+
+```bash
+cdx config send-uploads /path/to/chat/uploads
+cdx send work --from "build agent" --file capture.png --file report.txt "Build results"
+```
+
+`CDX_SEND_UPLOAD_DIR` overrides the saved directory. CDX requires one of these
+settings when attaching files. It accepts regular files up to 20 MB
+(20,000,000 bytes) from the current Git working tree or system temporary
+directories. Outside a Git repository, the current directory is the working
+tree. CDX refuses symlinks in attachment paths.
+
+CDX copies each attachment into a UTC date directory using
+`<YYYY-MM-DD>/<32 hex>_<safe name>`. The message includes the stored absolute
+paths in order, one per line after the text, so a compatible chat front end
+can render the files inline. With `--json`, the `files` array lists those
+same paths. Text can also come from `-` or `--stdin`.
 
 ## Restart with a handoff
 

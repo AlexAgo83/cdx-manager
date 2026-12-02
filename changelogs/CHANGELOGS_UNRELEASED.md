@@ -1,5 +1,10 @@
 # Unreleased
 
+## Send files to a session
+
+- Add repeatable `cdx send --file PATH` attachments. Copy regular files up to 20 MB from the working tree or a temporary directory to the directory set by `cdx config send-uploads` or `CDX_SEND_UPLOAD_DIR`.
+- Append the stored absolute paths to the message for inline display in compatible chat front ends and return them in the `--json` response.
+
 ## Restart a live session with a handoff
 
 - Add `cdx restart <name>` to request a handoff over remote control, wait for the corresponding turn to complete, and open a fresh conversation in the same terminal, profile and working directory.
