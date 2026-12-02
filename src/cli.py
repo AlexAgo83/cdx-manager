@@ -80,7 +80,7 @@ from .commands.vision import VISION_USAGE, handle_vision, read_vision_state
 from .config import PROVIDER_OLLAMA
 from .errors import CdxError
 from .mcp_server import handle_mcp
-from .remote_control import handle_send
+from .remote_control import SEND_USAGE, handle_send
 from .restart import RESTART_USAGE, handle_restart
 from .retro import handle_retro
 from .session_service import create_session_service
@@ -276,6 +276,7 @@ def _print_help(use_color=False):
         f"  {_style('cdx config <name> [--json]', '36', use_color)}",
         f"  {_style('cdx config <name> handoff on|off', '36', use_color)}",
         f"  {_style('cdx config <name> handoff-threshold 1..100', '36', use_color)}",
+        f"  {_style('cdx config send-uploads <dir> [--json]', '36', use_color)}",
         f"  {_style('cdx show <name> [--json]', '36', use_color)}",
         f"  {_style('cdx configs [--json]', '36', use_color)}",
         f"  {_style('cdx power|perm|fast|model <name|all|provider:PROVIDER|a,b> <value|default> [--json]', '36', use_color)}",
@@ -292,6 +293,7 @@ def _print_help(use_color=False):
         f"  {_style('cdx rescue [<session>] [--to <target>] [--yes] [--dry-run] [--json]', '36', use_color)}",
         f"  {_style('cdx retro [--limit N] [--json]', '36', use_color)}",
         f"  {_style('cdx handoff <name> [--json]', '36', use_color)}",
+        f"  {_style(SEND_USAGE.removeprefix('Usage: '), '36', use_color)}",
         f"  {_style(RESTART_USAGE.removeprefix('Usage: '), '36', use_color)}",
         f"  {_style('cdx handoff <source> <target> [--source-conversation ID | --source-native-transcript PATH | --source-transcript PATH] [--json]', '36', use_color)}",
         f"  {_style('cdx add [provider] <name> [--model MODEL] [--json]', '36', use_color)}",

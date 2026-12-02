@@ -32,7 +32,8 @@ from .claude_channel import sanitize_sender
 from .errors import CdxError
 from .session_helpers import _process_is_running
 
-SEND_USAGE = "Usage: cdx send <name> [--pid PID] ([--from LABEL] (<text> | - | --stdin) | --interrupt | --status) [--json]"
+SEND_USAGE = ("Usage: cdx send <name> [--pid PID] "
+              "([--from LABEL] [--file PATH ...] (<text> | - | --stdin) | --interrupt | --status) [--json]")
 MAX_REQUEST_BYTES = 256 * 1024
 EVENT_TEXT_LIMIT = 20000
 
@@ -381,6 +382,7 @@ def handle_send(rest, ctx):
             raise CdxError(SEND_USAGE) from None
         tail = tail[2:]
     base_dir = ctx["service"]["base_dir"]
+    stored = []
 
     if tail == ["--interrupt"]:
         answer, message = request(base_dir, name, "interrupt", pid=pid), f"Interrupt sent to {name}."
@@ -392,6 +394,12 @@ def handle_send(rest, ctx):
             if len(tail) < 3:
                 raise CdxError(SEND_USAGE)
             sender, tail = tail[1], tail[2:]
+        files = []
+        while tail[:1] == ["--file"]:
+            if len(tail) < 3 or not tail[1] or tail[1].startswith("--"):
+                raise CdxError(SEND_USAGE)
+            files.append(tail[1])
+            tail = tail[2:]
         if tail in (["-"], ["--stdin"]):
             # Keeps the message out of argv, which other local users can read.
             text = (ctx.get("prompt_stdin") or sys.stdin).read()
@@ -401,10 +409,20 @@ def handle_send(rest, ctx):
             text = " ".join(tail)
         else:
             raise CdxError(SEND_USAGE)
+        if files:
+            if not text.strip():
+                raise CdxError("cdx send: a message is required when attaching files.")
+            from .send_uploads import store_uploads
+
+            stored = store_uploads(files, base_dir, ctx.get("env", os.environ), ctx.get("cwd") or os.getcwd())
+            text = (text if text.endswith("\n") else text + "\n") + "\n".join(stored)
         answer = request(base_dir, name, "send", text, pid=pid, sender=sender)
         message = f"Message queued for {name}."
     if json_flag:
-        _write_json(ctx, _json_success("send", message, **{k: v for k, v in answer.items() if k != "ok"}))
+        details = {k: v for k, v in answer.items() if k != "ok"}
+        if stored:
+            details["files"] = stored
+        _write_json(ctx, _json_success("send", message, **details))
     else:
         details = {k: v for k, v in answer.items() if k not in ("ok", "queued")}
         ctx["out"](message + (f" {json.dumps(details)}" if details else "") + "\n")

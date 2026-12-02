@@ -45,6 +45,7 @@ cdx work
 | Assign an interactive supervisor | `cdx vision` | [Vision](docs/sessions-and-notifications.md#vision) |
 | Run on an SSH worker | `cdx run NAME --remote HOST` | [Remote workers](docs/operations.md#run-codex-or-ollama-on-an-ssh-worker) |
 | Read a session's conversation | `cdx conversation NAME --json` | [Conversations](docs/sessions-and-notifications.md#read-an-interactive-conversation) |
+| Send files to a session's chat | `cdx send NAME --file PATH "message"` | [Send files](docs/cli.md#send-files-to-a-session) |
 | Drive cdx from an MCP client | `cdx mcp serve` | [MCP server](docs/cli.md#mcp-server) |
 | Budget, continue or recover runs | `cdx run --budget`, `--continue-run` | [Costs, fix rounds and recovery](docs/features.md#run-costs-and-budgets) |
 

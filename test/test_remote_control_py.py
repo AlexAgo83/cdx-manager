@@ -14,7 +14,10 @@ import threading
 import time
 import unittest
 
-from src import claude_channel, remote_antigravity, remote_claude, remote_codex, remote_control, ws_client
+import pytest
+
+from src import claude_channel, remote_antigravity, remote_claude, remote_codex, remote_control, send_uploads, ws_client
+from src.cli import main
 from src.errors import CdxError
 
 FAKE_TUI = textwrap.dedent("""
@@ -162,7 +165,9 @@ class EndpointTests(unittest.TestCase):
             self.assertEqual(remote_control.handle_send(args, ctx), 0)
             self.assertEqual(endpoint.requests.get(timeout=2),
                              {"op": "send", "text": "hello there", "from": "web chat"})
-        self.assertTrue(json.loads("".join(out))["queued"])
+        result = json.loads("".join(out))
+        self.assertTrue(result["queued"])
+        self.assertNotIn("files", result)
 
     def test_send_carries_the_sender_with_stdin(self):
         with remote_control.Endpoint(self.base_dir, "work") as endpoint:
@@ -243,6 +248,134 @@ class EndpointTests(unittest.TestCase):
         with self.assertRaises(CdxError) as caught:
             remote_control.request(self.base_dir, "work", "send", "x")
         self.assertIn("--remote-control on", str(caught.exception))
+
+
+@pytest.fixture
+def attachment_workspace(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    scratch = tmp_path / "scratch"
+    workspace.mkdir()
+    scratch.mkdir()
+    monkeypatch.setattr(send_uploads, "SYSTEM_TEMP_DIRS", ())
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(scratch))
+    return workspace, scratch
+
+
+@pytest.mark.parametrize("message_args", [("line one\nline two",), ("-",), ("--stdin",)])
+def test_send_files_appends_stored_paths_and_preserves_sender(attachment_workspace, message_args):
+    workspace, scratch = attachment_workspace
+    cdx_home = scratch / "cdx"
+    uploads = scratch / "uploads"
+    (workspace / ".git").mkdir()
+    cwd = workspace / "nested"
+    cwd.mkdir()
+    first = workspace / "an image (1).png"
+    second = scratch / "second.txt"
+    first.write_bytes(b"image bytes")
+    second.write_bytes(b"second file")
+    out = io.StringIO()
+    options = {"env": {"CDX_HOME": str(cdx_home)}, "cwd": str(cwd), "stdout": out}
+    assert main(["config", "send-uploads", "../../scratch/uploads", "--json"], options) == 0
+    assert json.loads(out.getvalue())["send_upload_dir"] == str(uploads)
+
+    text = "line one\nline two"
+    if message_args[0] in ("-", "--stdin"):
+        options["prompt_stdin"] = io.StringIO(text + "\n")
+    send_out = io.StringIO()
+    with remote_control.Endpoint(str(cdx_home), "work") as endpoint:
+        args = ["send", "work", "--pid", str(os.getpid()), "--from", "web chat", "--file", "../" + first.name,
+                "--file", str(second), *message_args, "--json"]
+        assert main(args, {**options, "stdout": send_out}) == 0
+        result = json.loads(send_out.getvalue())
+        assert result["queued"] is True
+        stored = [pathlib.Path(path) for path in result["files"]]
+        assert len(stored) == 2
+        for path, name, contents in zip(stored, ("an_image_1_.png", second.name), (b"image bytes", b"second file")):
+            assert path.parent.parent == uploads
+            assert time.strptime(path.parent.name, "%Y-%m-%d")
+            assert path.name[32:] == "_" + name
+            assert len(path.name[:32]) == 32 and all(ch in "0123456789abcdef" for ch in path.name[:32])
+            assert path.read_bytes() == contents
+        expected = "\n".join([text, *result["files"]])
+        request = endpoint.requests.get(timeout=2)
+        assert request == {"op": "send", "text": expected, "from": "web chat"}
+        assert claude_channel.event(request["text"], request["from"])["params"] == {
+            "content": "[web chat] " + expected, "meta": {"from": "web chat"},
+        }
+
+
+def test_send_files_uses_environment_override(attachment_workspace):
+    workspace, scratch = attachment_workspace
+    (workspace / "capture.png").write_bytes(b"image")
+    cdx_home = scratch / "cdx"
+    out = io.StringIO()
+    options = {"env": {"CDX_HOME": str(cdx_home)}, "cwd": str(workspace), "stdout": out}
+    assert main(["config", "send-uploads", "saved"], options) == 0
+    options["env"]["CDX_SEND_UPLOAD_DIR"] = str(scratch / "override")
+    with remote_control.Endpoint(str(cdx_home), "work") as endpoint:
+        assert main(["send", "work", "--file", "capture.png", "look"], options) == 0
+        prompt = endpoint.requests.get(timeout=2)["text"]
+        assert pathlib.Path(prompt.splitlines()[1]).parent.parent == scratch / "override"
+    assert not list((workspace / "saved").iterdir())
+
+
+@pytest.mark.parametrize("kind, error", [
+    ("unconfigured", "No send upload directory configured"),
+    ("directory", "regular file"),
+    ("oversized", "exceeds 20 MB"),
+    ("outside", "outside the working tree and temporary directories"),
+    ("missing", "cannot read attachment"),
+    ("symlink", "without symlinks|symlinks are not allowed"),
+    ("parent symlink", "without symlinks|symlinks are not allowed"),
+    ("normalized symlink", "without symlinks|symlinks are not allowed"),
+])
+def test_send_files_refuses_unsafe_inputs_without_delivering(attachment_workspace, kind, error):
+    workspace, scratch = attachment_workspace
+    valid = workspace / "valid.txt"
+    valid.write_text("valid", encoding="utf-8")
+    source = workspace / "attachment"
+    if kind == "directory":
+        source.mkdir()
+    elif kind == "oversized":
+        with source.open("wb") as file:
+            file.truncate(20_000_001)
+    elif kind == "outside":
+        (workspace.parent / "outside.txt").write_text("outside", encoding="utf-8")
+        source = "../outside.txt"
+    elif kind in ("symlink", "parent symlink", "normalized symlink"):
+        try:
+            if kind == "symlink":
+                source.symlink_to(valid)
+            elif kind == "parent symlink":
+                source.symlink_to(scratch, target_is_directory=True)
+                (scratch / "file.txt").write_text("in temp", encoding="utf-8")
+                source /= "file.txt"
+            else:
+                sibling = workspace / "sibling"
+                sibling.mkdir()
+                source.symlink_to(sibling, target_is_directory=True)
+                source = source / ".." / valid.name
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Creating symlinks requires Windows Developer Mode or elevated privileges")
+            raise
+    uploads = scratch / "uploads"
+    cdx_home = scratch / "cdx"
+    env = {"CDX_HOME": str(cdx_home)}
+    if kind != "unconfigured":
+        env["CDX_SEND_UPLOAD_DIR"] = str(uploads)
+    with remote_control.Endpoint(str(cdx_home), "work") as endpoint:
+        with pytest.raises(CdxError, match=error):
+            main(["send", "work", "--file", "valid.txt", "--file", str(source), "look"],
+                 {"env": env, "cwd": str(workspace)})
+        assert endpoint.requests.empty()
+    assert not list(uploads.glob("*/*"))
+
+
+@pytest.mark.parametrize("tail", [(), ("--stdin",), ("capture.png",), ("capture.png", " ")])
+def test_send_files_requires_a_file_and_message(tail):
+    with pytest.raises(CdxError, match="Usage: cdx send|a message is required"):
+        remote_control.handle_send(["work", "--file", *tail], {"service": {"base_dir": "."}})
 
 
 class ClaudeSignalTests(unittest.TestCase):
