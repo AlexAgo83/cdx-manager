@@ -366,6 +366,20 @@ def request(base_dir, name, op, text=None, timeout=10, pid=None, *, sender=None,
     return answer
 
 
+def _resolve_send_vision(ctx, name):
+    from .commands.vision import read_vision_state, resolve_vision
+
+    service = ctx["service"]
+    if service["get_session"](name):
+        return name
+    if name != "vision" and service["get_session"]("vision"):
+        return "vision"
+    target, _ = resolve_vision(ctx, read_vision_state(service["base_dir"]))
+    if target is None:
+        raise CdxError("No Vision session is available. Configure one with `cdx vision --set SESSION`.", code="no_vision_target")
+    return target
+
+
 def handle_send(rest, ctx):
     from .cli_helpers import _json_success, _write_json
 
@@ -384,11 +398,10 @@ def handle_send(rest, ctx):
     base_dir = ctx["service"]["base_dir"]
     stored = []
 
-    if tail == ["--interrupt"]:
-        answer, message = request(base_dir, name, "interrupt", pid=pid), f"Interrupt sent to {name}."
-    elif tail == ["--status"]:
-        answer, message = request(base_dir, name, "status", pid=pid), f"Status of {name}."
+    if tail in (["--interrupt"], ["--status"]):
+        op = tail[0][2:]
     else:
+        op = "send"
         sender = None
         if tail[:1] == ["--from"]:
             if len(tail) < 3:
@@ -409,19 +422,30 @@ def handle_send(rest, ctx):
             text = " ".join(tail)
         else:
             raise CdxError(SEND_USAGE)
+        if files and not text.strip():
+            raise CdxError("cdx send: a message is required when attaching files.")
+
+    vision = name.casefold() == "vision"
+    if vision:
+        name = _resolve_send_vision(ctx, name)
+
+    if op == "send":
         if files:
-            if not text.strip():
-                raise CdxError("cdx send: a message is required when attaching files.")
             from .send_uploads import store_uploads
 
             stored = store_uploads(files, base_dir, ctx.get("env", os.environ), ctx.get("cwd") or os.getcwd())
             text = (text if text.endswith("\n") else text + "\n") + "\n".join(stored)
         answer = request(base_dir, name, "send", text, pid=pid, sender=sender)
         message = f"Message queued for {name}."
+    else:
+        answer = request(base_dir, name, op, pid=pid)
+        message = f"Status of {name}." if op == "status" else f"Interrupt sent to {name}."
     if json_flag:
         details = {k: v for k, v in answer.items() if k != "ok"}
         if stored:
             details["files"] = stored
+        if vision:
+            details["resolved_session"] = name
         _write_json(ctx, _json_success("send", message, **details))
     else:
         details = {k: v for k, v in answer.items() if k not in ("ok", "queued")}

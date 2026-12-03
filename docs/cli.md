@@ -35,7 +35,7 @@
 | `cdx history backfill-models [--dry-run \| --apply] [--json]` | Recover missing historical usage models from evidence tied to each run; defaults to a read-only preview |
 | `cdx last [--json]` | Launch the most recent existing session from launch history |
 | `cdx resume <name> [--conversation <id>] [--json]` | Resume the provider-native conversation for a session using the named command form; `--conversation` reopens that exact conversation and refuses with `conversation_not_found` if the profile has no such transcript |
-| `cdx send <name> [--pid PID] ([--from LABEL] [--file PATH ...] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Repeat `--file PATH` to attach files. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
+| `cdx send <name> [--pid PID] ([--from LABEL] [--file PATH ...] (<text>\|-\|--stdin)\|--interrupt\|--status) [--json]` | Deliver a message to a live session launched with remote control on. Use `vision` to address the [Vision supervisor](#send-to-the-vision-supervisor). Repeat `--file PATH` to attach files. Use `-` or `--stdin` to keep the message out of the process list. Use `--pid` to select a launcher or Codex TUI PID. The most recent live launch is selected by default. |
 | `cdx restart <name> [--pid PID] [--timeout SECONDS] [--wait] [--json]` | Ask a live remote-controlled launch for a handoff, then start a fresh conversation. |
 | `cdx restart <name> --status [--json]` | Show the last restart for the session. |
 | `cdx config <name> handoff on\|off` | Toggle automatic handoff for a Claude profile. |
@@ -936,6 +936,22 @@ choice; elsewhere press Enter once. Antigravity keeps the TUI and stream-json sw
 
 See [remote control validation](remote-control-validation.md) for CI evidence
 and exact authenticated live-check commands on Linux, macOS and Windows.
+
+## Send to the Vision supervisor
+
+Use `cdx send vision "Check this run"` to address the current
+[Vision supervisor](sessions-and-notifications.md#vision). The alias is
+case-insensitive and works with `--status`, `--interrupt`, and `--file`.
+It uses the same selection as `cdx vision --resolve`, trying the holder first
+and then the fallbacks in order. The selected session must answer its remote
+control endpoint and have no known current quota exhaustion.
+
+An existing session with the exact spelling you typed takes priority, followed
+by an existing session named `vision`, even when that session is offline.
+`--pid` selects a launch within the resulting session. The human output names
+the destination and `--json` includes `resolved_session`. If the alias has no
+available target, use `cdx vision --set SESSION` to configure the holder and
+`cdx vision` to inspect its availability.
 
 ## Send files to a session
 
