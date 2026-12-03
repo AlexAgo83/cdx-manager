@@ -102,7 +102,7 @@ def _usage_reason(ctx, session):
     return "available" if remaining else "usage_unknown"
 
 
-def _resolve_vision(ctx, state):
+def resolve_vision(ctx, state):
     service = ctx["service"]
     candidates = []
     names = dict.fromkeys([state["holder"], *state["fallback"]])
@@ -158,7 +158,7 @@ def handle_vision(rest, ctx):
         message = "Vision settings saved."
     else:
         state = read_vision_state(service["base_dir"])
-        target, candidates = _resolve_vision(ctx, state)
+        target, candidates = resolve_vision(ctx, state)
         state.update(target=target, candidates=candidates)
         message = "Vision status loaded."
         if parsed["resolve"] and target is None:

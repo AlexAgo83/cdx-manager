@@ -8,6 +8,7 @@ from cli_test_support import CliTestBase
 from src.cli import main
 from src.errors import CdxError
 from src.session_service import create_session_service
+from src.session_store import create_session_store
 
 
 class VisionCommandTests(CliTestBase):
@@ -28,7 +29,7 @@ class VisionCommandTests(CliTestBase):
         self.addCleanup(control_patch.stop)
         self.service["get_status_row"] = self.read_usage
 
-    def request(self, base_dir, name, op, *args):
+    def request(self, base_dir, name, op, *args, **kwargs):
         self.assertEqual(base_dir, self.base_dir)
         if name not in self.live:
             raise CdxError(f"No control endpoint for {name}.")
@@ -186,6 +187,62 @@ class VisionCommandTests(CliTestBase):
             {"session": "last-resort", "reason": "endpoint_unavailable"},
         ])
         self.assertIsNone(self.vision_json()["target"])
+
+    def test_send_vision_resolves_to_the_holder_case_insensitively(self):
+        self.configure()
+        self.live.update(("primary", "backup"))
+        code, stdout = self.cli("send", "ViSiOn", "Check this run", "--json")
+        self.assertEqual(code, 0)
+        result = json.loads(stdout)
+        self.assertEqual(result["resolved_session"], "primary")
+        self.assertEqual(result["message"], "Message queued for primary.")
+        self.assertEqual(self.control.call_args_list, [
+            call(self.base_dir, "primary", "status"),
+            call(self.base_dir, "primary", "send", "Check this run", pid=None, sender=None),
+        ])
+
+    def test_send_vision_status_and_interrupt_use_the_first_available_fallback(self):
+        self.configure()
+        self.live.update(("backup", "last-resort"))
+        self.assertEqual(self.cli("send", "vision", "--status"), (0, "Status of backup.\n"))
+        self.control.reset_mock()
+        self.assertEqual(self.cli("send", "vision", "--pid", "123", "--interrupt"), (0, "Interrupt sent to backup.\n"))
+        self.assertEqual(self.control.call_args_list, [
+            call(self.base_dir, "primary", "status"),
+            call(self.base_dir, "backup", "status"),
+            call(self.base_dir, "backup", "interrupt", pid=123),
+        ])
+
+    def test_send_vision_can_attach_files(self):
+        self.configure()
+        self.live.add("primary")
+        stored = [str(Path(self.base_dir) / "stored.txt")]
+        with patch("src.send_uploads.store_uploads", return_value=stored) as upload:
+            code, stdout = self.cli("send", "vision", "--file", "report.txt", "Review this", "--json")
+        self.assertEqual(code, 0)
+        result = json.loads(stdout)
+        self.assertEqual((result["resolved_session"], result["files"]), ("primary", stored))
+        self.assertEqual(upload.call_args.args[0], ["report.txt"])
+        self.control.assert_called_with(self.base_dir, "primary", "send", f"Review this\n{stored[0]}", pid=None, sender=None)
+
+    def test_send_vision_reports_how_to_configure_a_missing_target(self):
+        with self.assertRaisesRegex(CdxError, "No Vision session.*cdx vision --set") as error:
+            self.cli("send", "vision", "Check this run")
+        self.assertEqual(error.exception.code, "no_vision_target")
+        self.control.assert_not_called()
+
+    def test_send_vision_prefers_a_real_session_named_vision(self):
+        self.configure()
+        store = create_session_store(self.base_dir)
+        self.assertTrue(store["add_session"]({"name": "vision", "provider": "codex"})["ok"])
+        self.live.add("primary")
+        with self.assertRaisesRegex(CdxError, "No control endpoint for vision"):
+            self.cli("send", "vision", "Check this run")
+        self.control.assert_called_once_with(self.base_dir, "vision", "send", "Check this run", pid=None, sender=None)
+        self.live.add("vision")
+        code, stdout = self.cli("send", "VISION", "--status", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["resolved_session"], "vision")
 
     def test_status_and_listing_show_configured_holder_without_endpoint_probe(self):
         self.configure()
