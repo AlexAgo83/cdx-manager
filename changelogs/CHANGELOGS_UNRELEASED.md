@@ -1,5 +1,10 @@
 # Unreleased
 
+## Conversation terminal events
+
+- Add recorded turn durations for Claude and Codex to `cdx conversation --json`. Show Claude's running task counts at turn end, away recaps, and background task launches and terminal notices.
+- Add Claude's current todo, permission mode, and pull request links as optional conversation page fields.
+
 ## Interactive background tasks
 
 - Add `background_tasks` to `cdx conversation --json` pages and `cdx agents --json` rows. Report Claude background tool lifecycles and Codex shell executions with a recorded start and no end, using a bounded scan of the selected transcript.

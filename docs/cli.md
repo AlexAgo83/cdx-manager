@@ -830,6 +830,37 @@ The scan reads up to 8 MiB from the end of one file and stops at the most recent
 compaction boundary. An empty list means no task evidence was found within that
 window. Tasks launched before the window are outside its scope.
 
+### Terminal events and session state in conversation pages
+
+The `entries` array can also contain system entries, using the same `at` and
+`id` fields as messages and tools. These entries have a `kind` discriminator.
+
+| Kind | Fields |
+| --- | --- |
+| `turn_end` | `duration_ms` from Claude's turn duration or Codex's recorded task completion. For Claude, `running_tasks` maps each running task kind to its count immediately before the turn end. The field is omitted for an empty count. |
+| `recap` | Redacted `text` from Claude's away summary. |
+| `task_event` | Claude background task `state` (`started`, `completed`, `failed` or `killed`), `task_kind`, short redacted `description`, and `tool_use_id` (null if unavailable). A Monitor launch can include recorded `timeout_ms`. A terminal notice can include `exit_code`. |
+
+Task events use the background task kinds above, with `unknown` when a notice
+cannot be tied to a known launch. Background tool calls supply launch evidence.
+Claude's task notices stay hidden from user text. Raw task output and output
+paths from notifications are omitted. Historical task counts and notice
+correlation use the same bounded scan as the task snapshot, ending at the
+event's transcript position. Existing entries keep their relative order and
+positions within each record.
+
+Claude pages may also include these optional fields alongside `entries`.
+They reflect the latest evidence in the last 8 MiB of the transcript,
+independent of the entry limit or cursor.
+
+| Field | Value |
+| --- | --- |
+| `current_todo` | Redacted text of the first in-progress item from the latest `TodoWrite`, or the description of the latest in-progress `task_status` attachment, whichever record is newer. A newer update without an in-progress item clears the field. |
+| `permission_mode` | Value of the latest recorded `permission-mode` entry. |
+| `pr_links` | Distinct pull request links, each with a redacted `url` and integer `number`, newest record first. |
+
+`cdx schema --json` lists the added fields under `outputs.conversation`.
+
 ### Resolve the conversation of a live Codex process
 
 Consumers such as example-project can request process-scoped resolution without

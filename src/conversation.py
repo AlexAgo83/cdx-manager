@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from datetime import datetime
 
 from .config import PROVIDERS
@@ -121,10 +122,12 @@ def _queued_prompt(record):
     return attachment.get("prompt")
 
 
-_CLAUDE_HARNESS = re.compile(
-    r"\s*(?:<(?P<tag>task-notification|local-command-stdout|local-command-stderr|command-name|command-message|command-args|system-reminder)>"
-    r"(?:(?!</(?P=tag)>).)*</(?P=tag)>\s*)+", re.S,
+_CLAUDE_HARNESS_PATTERN = (
+    r"\s*<(?P<tag>task-notification|local-command-stdout|local-command-stderr|command-name|command-message|command-args|system-reminder)>"
+    r"(?P<body>(?:(?!</(?P=tag)>).)*)</(?P=tag)>\s*"
 )
+_CLAUDE_HARNESS = re.compile(rf"(?:{_CLAUDE_HARNESS_PATTERN})+", re.S)
+_CLAUDE_HARNESS_BLOCK = re.compile(_CLAUDE_HARNESS_PATTERN, re.S)
 # Claude Code wraps long pasted text in matching tags; show only the pasted text.
 _CLAUDE_PASTED = re.compile(r'<pasted_content id="([0-9A-Za-z]{1,32})">\n?(.*?)\n?</pasted_content id="\1">', re.S)
 # A whole message delivered through cdx's Claude Code channel (claude_channel.py).
@@ -171,6 +174,15 @@ def _claude_user_content(content):
     )]
 
 
+def _record_stamp(record, key="timestamp"):
+    stamp = record.get(key)
+    try:
+        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return stamp
+
+
 def _entries(provider, record, names):
     if not isinstance(record, dict):
         return []
@@ -182,11 +194,7 @@ def _entries(provider, record, names):
     if provider == "claude" and record.get("isMeta") and not _channel_message(record):
         return []
     agy_step = provider == "antigravity" and record.get("type") in AGY_STEPS
-    stamp = record.get("created_at") if agy_step else record.get("timestamp")
-    try:
-        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except (AttributeError, TypeError, ValueError):
-        stamp = None
+    stamp = _record_stamp(record, "created_at" if agy_step else "timestamp")
     if agy_step:
         return _antigravity_entries(record, stamp)
     if provider == "codex":
@@ -376,17 +384,65 @@ def _reverse_records(handle, end, floor=0):
 
 _CLAUDE_TASK_KINDS = {"Bash": "shell", "Monitor": "monitor", "Agent": "subagent", "Task": "subagent", "Workflow": "workflow"}
 _CLAUDE_TASK_STATES = {"completed": "completed", "failed": "failed", "killed": "stopped"}
-_TASK_NOTIFICATION = re.compile(r"\s*<task-notification>((?:(?!</task-notification>).)*)</task-notification>\s*", re.S)
-_TASK_NOTIFICATION_FIELD = re.compile(r"<(task-id|tool-use-id|status)>\s*([^<>]+?)\s*</\1>")
+_TASK_NOTIFICATION_FIELD = re.compile(r"<(task-id|tool-use-id|status|summary|exit-code|output|output-file|event)>(.*?)</\1>", re.S)
+_TASK_EXIT_CODE = re.compile(r"\bexit(?:ed with)? code (-?[0-9]{1,10})\)?\.?\s*$", re.I)
+
+
+def _claude_blocks(content):
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _claude_message_blocks(record):
+    message = record.get("message")
+    return _claude_blocks(message.get("content")) if isinstance(message, dict) else []
+
+
+def _claude_task_launch(block):
+    name, identifier, inputs = block.get("name"), block.get("id"), block.get("input")
+    if (block.get("type") == "tool_use" and isinstance(name, str) and name in _CLAUDE_TASK_KINDS
+            and isinstance(identifier, str) and identifier and isinstance(inputs, dict)
+            and (name in ("Monitor", "Workflow") or inputs.get("run_in_background") is True)):
+        return identifier, _CLAUDE_TASK_KINDS[name], inputs
+    return None
+
+
+def _claude_task_notices(record):
+    if record.get("type") == "user":
+        blocks = _claude_message_blocks(record)
+    elif record.get("type") == "attachment":
+        attachment = record.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("commandMode") != "task-notification":
+            return
+        blocks = _claude_blocks(attachment.get("prompt"))
+    else:
+        return
+    for block in blocks:
+        body = block.get("text")
+        if (block.get("type") != "text" or not isinstance(body, str) or "<task-notification>" not in body
+                or not _CLAUDE_HARNESS.fullmatch(body)):
+            continue
+        for notice in _CLAUDE_HARNESS_BLOCK.finditer(body):
+            if notice["tag"] != "task-notification":
+                continue
+            fields = {}
+            for key, value in _TASK_NOTIFICATION_FIELD.findall(notice["body"]):
+                if key not in ("output", "output-file", "event"):
+                    fields.setdefault(key, value.strip())
+            if fields.get("task-id") or fields.get("tool-use-id"):
+                yield fields
+
+
+def _task_description(description, fallback=""):
+    description = description if isinstance(description, str) and description.strip() else fallback
+    return " ".join(_redact(description).split())[:120] if isinstance(description, str) else ""
 
 
 def _start_background_task(tasks, identifier, kind, description, fallback, stamp):
     if not isinstance(identifier, str) or not identifier or identifier in tasks:
         return
-    description = description if isinstance(description, str) and description.strip() else fallback
-    description = description if isinstance(description, str) else ""
-    head = " ".join(_redact(description).split())[:120]
-    tasks[identifier] = {"kind": kind, "description": head, "started_at": stamp,
+    tasks[identifier] = {"kind": kind, "description": _task_description(description, fallback), "started_at": stamp,
                          "state": "running", "tool_use_id": identifier}
 
 
@@ -398,14 +454,7 @@ def _finish_background_task(tasks, identifier, state, stamp):
 
 
 def _claude_background_tasks(record, tasks, aliases, stamp):
-    message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-    if not isinstance(blocks, list):
-        return
-    for block in blocks:
-        if not isinstance(block, dict):
-            continue
+    for block in _claude_message_blocks(record):
         if record.get("type") == "assistant" and block.get("type") == "tool_use":
             name, identifier, inputs = block.get("name"), block.get("id"), block.get("input")
             if not isinstance(inputs, dict) or not isinstance(name, str):
@@ -414,8 +463,8 @@ def _claude_background_tasks(record, tasks, aliases, stamp):
                 target = inputs.get("task_id") or inputs.get("shell_id")
                 if isinstance(target, str):
                     _finish_background_task(tasks, aliases.get(target, target), "stopped", stamp)
-            elif name in _CLAUDE_TASK_KINDS and (name in ("Monitor", "Workflow") or inputs.get("run_in_background") is True):
-                _start_background_task(tasks, identifier, _CLAUDE_TASK_KINDS[name], inputs.get("description"),
+            elif launch := _claude_task_launch(block):
+                _start_background_task(tasks, identifier, launch[1], inputs.get("description"),
                                        inputs.get("command") or inputs.get("prompt"), stamp)
                 if isinstance(identifier, str) and identifier in tasks and isinstance(inputs.get("name"), str):
                     aliases[inputs["name"]] = identifier
@@ -425,35 +474,41 @@ def _claude_background_tasks(record, tasks, aliases, stamp):
                 for key in ("backgroundTaskId", "taskId", "agentId"):
                     if isinstance(result.get(key), str):
                         aliases[result[key]] = identifier
-        elif record.get("type") == "user" and block.get("type") == "text":
-            notice = _TASK_NOTIFICATION.fullmatch(block["text"]) if isinstance(block.get("text"), str) else None
-            if notice:
-                fields = dict(_TASK_NOTIFICATION_FIELD.findall(notice[1]))
-                identifier = fields.get("tool-use-id") or aliases.get(fields.get("task-id"))
-                if identifier in tasks:
-                    if fields.get("task-id"):
-                        aliases[fields["task-id"]] = identifier
-                    if state := _CLAUDE_TASK_STATES.get(fields.get("status")):
-                        _finish_background_task(tasks, identifier, state, stamp)
+    for fields in _claude_task_notices(record):
+        identifier = fields.get("tool-use-id") or aliases.get(fields.get("task-id"))
+        if identifier in tasks:
+            if fields.get("task-id"):
+                aliases[fields["task-id"]] = identifier
+            if state := _CLAUDE_TASK_STATES.get(fields.get("status")):
+                _finish_background_task(tasks, identifier, state, stamp)
 
 
-def _background_tasks(handle, end, provider):
+_CLAUDE_SESSION_MARKERS = (b'"TodoWrite"', b'"task_status"', b'"permission-mode"', b'"pr-link"')
+
+
+def _background_task_state(handle, end, provider, session_state=None):
     if provider == "claude":
         markers = (b'"compact_boundary"', b'"tool_use"', b'"backgroundTaskId"', b'"taskId"', b'"agentId"', b'<task-notification>')
     elif provider == "codex":
         markers = (b'"compacted"', b'"context_compacted"', b'"exec_command_begin"', b'"exec_command_end"')
     else:
-        return []
+        return {}, {}
     records = []
+    links = {}
+    track_tasks = True
     for _, _, prefix, length in _reverse_records(handle, end, max(0, end - MAX_BACKGROUND_TASK_BYTES)):
-        if not any(marker in prefix for marker in markers):
+        task_record = track_tasks and any(marker in prefix for marker in markers)
+        session_record = session_state is not None and any(marker in prefix for marker in _CLAUDE_SESSION_MARKERS)
+        if not task_record and not session_record:
             continue
         if length > MAX_LINE_BYTES:
             head = prefix.decode("utf-8", errors="replace")
             if (_prefix_string(head, "type") == "compacted" and provider == "codex"
                     or provider == "claude" and _prefix_string(head, "type") == "system"
                     and _prefix_string(head, "subtype") == "compact_boundary"):
-                break
+                if session_state is None:
+                    break
+                track_tasks = False
             continue
         if not prefix.endswith(b"\n"):
             continue
@@ -464,10 +519,16 @@ def _background_tasks(handle, end, provider):
         if not isinstance(record, dict):
             continue
         kind = record.get("type")
+        if session_record:
+            _claude_session_record(record, session_state, links)
+        if not task_record:
+            continue
         if provider == "claude":
             if kind == "system" and record.get("subtype") == "compact_boundary":
-                break
-            if kind in ("assistant", "user"):
+                if session_state is None:
+                    break
+                track_tasks = False
+            if kind in ("assistant", "user", "attachment"):
                 records.append(record)
         elif kind == "compacted":
             break
@@ -477,6 +538,11 @@ def _background_tasks(handle, end, provider):
             if payload.get("type") in ("exec_command_begin", "exec_command_end"):
                 records.append(record)
 
+    if session_state is not None:
+        if session_state.get("current_todo") is None:
+            session_state.pop("current_todo", None)
+        if links:
+            session_state["pr_links"] = list(links.values())
     tasks, aliases = {}, {}
     for record in reversed(records):
         stamp = record.get("timestamp")
@@ -496,7 +562,105 @@ def _background_tasks(handle, end, provider):
                 if isinstance(command, list):
                     command = " ".join(part for part in command if isinstance(part, str))
                 _start_background_task(tasks, identifier, "shell", payload.get("description"), command, stamp)
+    return tasks, aliases
+
+
+def _background_tasks(handle, end, provider, session_state=None):
+    tasks, _ = _background_task_state(handle, end, provider, session_state)
     return list(tasks.values())
+
+
+def _claude_todo(record):
+    if record.get("type") == "attachment":
+        attachment = record.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "task_status":
+            return True, attachment.get("description") if attachment.get("status") in ("in_progress", "running") else None
+    elif record.get("type") == "assistant":
+        for block in reversed(_claude_message_blocks(record)):
+            inputs = block.get("input")
+            if block.get("type") == "tool_use" and block.get("name") == "TodoWrite" and isinstance(inputs, dict):
+                todos = inputs.get("todos")
+                if isinstance(todos, list):
+                    return True, next((todo["content"] for todo in todos if isinstance(todo, dict)
+                                       and todo.get("status") == "in_progress" and isinstance(todo.get("content"), str)), None)
+    return False, None
+
+
+def _claude_session_record(record, state, links):
+    kind = record.get("type")
+    if kind == "permission-mode":
+        mode = record.get("permissionMode")
+        if isinstance(mode, str) and mode.strip():
+            state.setdefault("permission_mode", _redact(mode))
+    elif kind == "pr-link":
+        url, number = record.get("prUrl"), record.get("prNumber")
+        if isinstance(url, str) and re.fullmatch(r"https?://[^/\s]+/\S+", url) and type(number) is int and number > 0:
+            links.setdefault(url, {"url": _redact(url), "number": number})
+    elif "current_todo" not in state:
+        seen_todo, todo = _claude_todo(record)
+        if seen_todo:
+            state["current_todo"] = _redact(todo) if isinstance(todo, str) and todo.strip() else None
+
+
+def _turn_end(duration, stamp):
+    if type(duration) is int and duration >= 0:
+        return {**_entry("system", at=stamp), "kind": "turn_end", "duration_ms": duration}
+    return None
+
+
+def _claude_tasks_before(handle, start):
+    # Look back from the event so pagination and later appends cannot change it.
+    position = handle.tell()
+    try:
+        return _background_task_state(handle, start, "claude")
+    finally:
+        handle.seek(position)
+
+
+def _task_event(state, kind, description, identifier, stamp):
+    return {**_entry("system", at=stamp), "kind": "task_event", "state": state,
+            "task_kind": kind, "description": description,
+            "tool_use_id": _redact(identifier) if identifier else None}
+
+
+def _claude_terminal_entries(handle, start, record, stamp):
+    kind = record.get("type")
+    if kind == "system":
+        subtype = record.get("subtype")
+        if subtype == "turn_duration" and (entry := _turn_end(record.get("durationMs"), stamp)):
+            tasks, _ = _claude_tasks_before(handle, start)
+            if running := Counter(task["kind"] for task in tasks.values() if task["state"] == "running"):
+                entry["running_tasks"] = dict(running)
+            return [entry]
+        content = record.get("content")
+        if subtype == "away_summary" and isinstance(content, str) and content.strip():
+            return [{**_entry("system", content, at=stamp), "kind": "recap"}]
+    entries = []
+    if kind == "assistant" and not record.get("isMeta"):
+        for block in _claude_message_blocks(record):
+            if launch := _claude_task_launch(block):
+                identifier, task_kind, inputs = launch
+                entry = _task_event("started", task_kind, _task_description(inputs.get("description")), identifier, stamp)
+                timeout = inputs.get("timeout_ms")
+                if task_kind == "monitor" and type(timeout) is int and timeout >= 0:
+                    entry["timeout_ms"] = timeout
+                entries.append(entry)
+    notices = [notice for notice in _claude_task_notices(record) if notice.get("status") in _CLAUDE_TASK_STATES]
+    if notices:
+        tasks, aliases = _claude_tasks_before(handle, start)
+        for notice in notices:
+            identifier = notice.get("tool-use-id") or aliases.get(notice.get("task-id"))
+            task = tasks.get(identifier, {})
+            summary = notice.get("summary", "")
+            entry = _task_event(notice["status"], task.get("kind", "unknown"),
+                                task.get("description") or _task_description(summary), identifier, stamp)
+            exit_code = notice.get("exit-code", "")
+            if re.fullmatch(r"-?[0-9]{1,10}", exit_code):
+                entry["exit_code"] = int(exit_code)
+            elif match := _TASK_EXIT_CODE.search(summary):
+                entry["exit_code"] = int(match[1])
+            entries.append(entry)
+    return entries
 
 
 def read_background_tasks(provider, auth_home, conversation_id):
@@ -554,8 +718,16 @@ def _record_entries(handle, start, provider, prefix, length, names):
         entries = _entries(provider, record, names)
     except (ValueError, UnicodeError, RecursionError):
         return []
-    if entries and entries[0]["role"] == "error" and _repeats_codex_error(handle, start, record["payload"]):
-        return []
+    if not isinstance(record, dict):
+        return entries
+    if provider == "codex" and record.get("type") == "event_msg" and isinstance(payload := record.get("payload"), dict):
+        if entries and entries[0]["role"] == "error" and _repeats_codex_error(handle, start, payload):
+            entries = []
+        if payload.get("type") == "task_complete" and (entry := _turn_end(payload.get("duration_ms"), _record_stamp(record))):
+            entries.append(entry)
+    elif provider == "claude":
+        # Append to the line's existing entries so old block indexes stay valid.
+        entries.extend(_claude_terminal_entries(handle, start, record, _record_stamp(record)))
     return entries
 
 
@@ -802,7 +974,7 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
             if _file_identity is not None and (stat.st_dev, stat.st_ino) != _file_identity:
                 return {**page, "status": "unavailable", "reason": "evidence_changed"}
             identity = hashlib.sha256(f"{provider}:{os.path.realpath(path)}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
-            page["background_tasks"] = _background_tasks(handle, stat.st_size, provider)
+            page["background_tasks"] = _background_tasks(handle, stat.st_size, provider, page if provider == "claude" else None)
             if tail is not None or before is not None:
                 return _read_tail(handle, stat, identity, provider, page, tail if tail is not None else limit, before)
             offset, index, names = 0, 0, {}
