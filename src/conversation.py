@@ -259,8 +259,22 @@ def _field_start(prefix, field, start=0):
         return None
 
 
-def _oversized_entry(provider, prefix):
+def _prefix_string(prefix, field, start=0):
+    at = _field_start(prefix, field, start)
+    try:
+        value, _ = json.JSONDecoder().raw_decode(prefix, at) if at is not None else (None, 0)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _oversized_entry(provider, prefix, names=None):
     prefix = prefix.decode("utf-8", errors="replace")
+    stamp = _prefix_string(prefix, "timestamp")
+    try:
+        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        stamp = None
     kind = _field_start(prefix, "type")
     try:
         value, _ = json.JSONDecoder().raw_decode(prefix, kind) if kind is not None else (None, 0)
@@ -283,6 +297,13 @@ def _oversized_entry(provider, prefix):
     message = _field_start(prefix, "payload" if provider == "codex" else "message")
     if message is None or prefix[message:message + 1] != "{":
         return None
+    payload_kind = _prefix_string(prefix, "type", message) if provider == "codex" else None
+    if payload_kind and (payload_kind.endswith("_call") or payload_kind.endswith("_call_output")):
+        # A huge Codex tool call or output (a long command log) is still a tool step: keep it in its run.
+        tool = {"call_id": _prefix_string(prefix, "call_id", message), "name": _prefix_string(prefix, "name", message)}
+        result = payload_kind.endswith("output")
+        return _entry("tool", name=_tool_name(tool, names if names is not None else {}, result),
+                      summary="Result recorded" if result else "Call recorded", at=stamp)
     role = _field_start(prefix, "role", message)
     if role is None and provider != "codex":
         role = _field_start(prefix, "type")
@@ -294,9 +315,9 @@ def _oversized_entry(provider, prefix):
         # A large tool result (an image read) is tool output, never an operator message.
         content = _field_start(prefix, "content", message)
         if content is not None and '"tool_result"' in prefix[content:content + 300]:
-            return _entry("tool", name="tool", summary="Result recorded")
+            return _entry("tool", name="tool", summary="Result recorded", at=stamp)
     return _entry(value if value in ("user", "assistant", "tool") else "tool",
-                  "[élément trop volumineux ignoré]")
+                  "[élément trop volumineux ignoré]", at=stamp)
 
 
 REVERSE_BLOCK_BYTES = 64 * 1024
@@ -338,7 +359,7 @@ def _reverse_records(handle, end):
 
 def _record_entries(provider, prefix, length, names):
     if length > MAX_LINE_BYTES:
-        entry = _oversized_entry(provider, prefix)
+        entry = _oversized_entry(provider, prefix, names)
         return [entry] if entry is not None else []
     try:
         return _entries(provider, json.loads(prefix), names)
@@ -617,7 +638,7 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
                 start = handle.tell()
                 line = handle.readline(MAX_LINE_BYTES + 1)
                 if len(line) > MAX_LINE_BYTES:
-                    entry = _oversized_entry(provider, line)
+                    entry = _oversized_entry(provider, line, names)
                     # Finish this record even beyond the page scan budget. Never
                     # retain its body, and retry from start if its newline is pending.
                     while line and not line.endswith(b"\n"):

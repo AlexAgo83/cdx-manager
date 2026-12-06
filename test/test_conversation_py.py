@@ -745,3 +745,22 @@ def test_status_line_context_reaches_the_conversation_page(tmp_path):
     assert read_conversation("claude", str(home), conversation_id=CONVERSATION)["context"]["used_pct"] == 25.0
     assert not record_context("{}", env={"HOME": str(home)})
     assert "context" not in read_conversation("codex", str(home))
+
+
+def test_oversized_codex_tool_output_stays_a_dated_tool_step(tmp_path):
+    # A huge command log (2026-12-06) came back as an undated, unnamed tool entry and split the HQ tool run.
+    path = tmp_path / "sessions" / "2026" / f"rollout-2026-11-03-{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True)
+    call = {"timestamp": "2026-12-06T12:01:01.000Z", "type": "response_item",
+            "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "make"}}
+    path.write_text(json.dumps(call) + "\n")
+    with path.open("ab") as handle:
+        handle.write(b'{"timestamp":"2026-12-06T12:01:44.000Z","type":"response_item","payload":'
+                     b'{"type":"custom_tool_call_output","call_id":"c1","output":"')
+        for _ in range(20):
+            handle.write(b"x" * (1024 * 1024))
+        handle.write(b'"}}\n')
+    for page in (read(("codex", tmp_path, path)), read(("codex", tmp_path, path), tail=5)):
+        assert [(e["role"], e["tool_name"], e["tool_summary"], e["at"]) for e in page["entries"]] == [
+            ("tool", "exec", "Call recorded", "2026-12-06T12:01:01.000Z"),
+            ("tool", "exec", "Result recorded", "2026-12-06T12:01:44.000Z")]
