@@ -51,7 +51,66 @@ def test_unsupported_provider_json():
     stdout = io.StringIO()
     ctx = {"service": {"get_session": lambda name: {"name": name, "provider": "ollama"}}, "out": stdout.write}
     assert handle_conversation(["local", "--json"], ctx) == 0
-    assert json.loads(stdout.getvalue())["status"] == "unsupported"
+    page = json.loads(stdout.getvalue())
+    assert page["status"] == "unsupported"
+    assert page["background_tasks"] == []
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
+    conversation_id = "11111111-1111-4111-8111-111111111111"
+    if provider == "claude":
+        path = tmp_path / ".claude" / "projects" / "example" / f"{conversation_id}.jsonl"
+    else:
+        path = tmp_path / "sessions" / f"rollout-2026-11-04-{conversation_id}.jsonl"
+    path.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "conversation" / f"{provider}-background-tasks.jsonl"
+    path.write_bytes(fixture.read_bytes())
+    session = {"name": "work", "provider": provider, "authHome": str(tmp_path), "conversation": {"id": conversation_id}}
+    output = io.StringIO()
+    ctx = {"service": {"get_session": lambda name: session}, "out": output.write}
+
+    def invoke(*args):
+        output.seek(0)
+        output.truncate()
+        assert handle_conversation(["work", "--json", *args], ctx) == 0
+        return json.loads(output.getvalue())
+
+    tasks = invoke("--limit", "1")["background_tasks"]
+    page = invoke("--tail", "1")
+    assert page["background_tasks"] == tasks
+    assert invoke("--cursor", page["next_cursor"])["background_tasks"] == tasks
+    if provider == "claude":
+        assert [(task["tool_use_id"], task["kind"], task["state"], task.get("ended_at")) for task in tasks] == [
+            ("toolu_monitor", "monitor", "running", None),
+            ("toolu_bash", "shell", "completed", "2026-11-04T10:05:00Z"),
+            ("toolu_killed", "shell", "stopped", "2026-11-04T10:06:00Z"),
+            ("toolu_agent", "subagent", "running", None),
+            ("toolu_workflow", "workflow", "stopped", "2026-11-04T10:07:00Z"),
+        ]
+        assert all(task["started_at"] == "2026-11-04T10:03:00Z" for task in tasks)
+        assert tasks[0]["description"] == "Watch the build"
+        assert tasks[1]["description"] == "[REDACTED] npm test"
+        assert tasks[3]["description"] == "Review the build for intermittent failures."
+        notice = ("<task-notification><task-id>a01</task-id><tool-use-id>toolu_agent</tool-use-id>"
+                  "<status>failed</status></task-notification>")
+        terminal_record = {"type": "user", "timestamp": "2026-11-04T10:08:00Z",
+                           "message": {"role": "user", "content": notice}}
+    else:
+        assert tasks == [{"kind": "shell", "description": "tail -f build.log", "started_at": "2026-11-04T10:05:00Z",
+                          "state": "running", "tool_use_id": "call_running"}]
+        terminal_record = {"type": "event_msg", "timestamp": "2026-11-04T10:08:00Z",
+                           "payload": {"type": "exec_command_end", "call_id": "call_running", "exit_code": 0}}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(terminal_record))
+    assert invoke("--cursor", page["next_cursor"])["background_tasks"] == tasks
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+    updated = invoke("--cursor", page["next_cursor"])["background_tasks"]
+    if provider == "claude":
+        assert updated[3] == {**tasks[3], "state": "failed", "ended_at": "2026-11-04T10:08:00Z"}
+    else:
+        assert updated == []
 
 
 @pytest.mark.parametrize("recorded_id", [None, "remote-only"])

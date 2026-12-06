@@ -3,8 +3,8 @@
 `cdx notify` hears every hook event and used to forget it once the alert was
 out. Here the same event also rewrites one small record per session, so a
 dashboard, a chat agent or a terminal board can ask `cdx agents --json` which
-sessions are working, waiting for their user, done, failed or out of quota
-without parsing transcripts or terminals.
+sessions are working, waiting for their user, done, failed or out of quota.
+The JSON command also reads background task evidence from the conversation.
 
 One file per session rather than one shared file: two sessions finishing in
 the same instant then never race over a single document.
@@ -91,10 +91,20 @@ def record(ctx, name, payload, event, error_class, cwd, env, prompt=None):
     state, reason = classified
     path = os.path.join(state_dir(base_dir), f"{name}.json")
     current = _read(path) or {}
-    # Tool activity only clears a wait; it must not erase a failure or keep
-    # rewriting the record on every tool call in an otherwise working turn.
-    if event in ("pretooluse", "posttooluse") and current.get("state") != "waiting":
+    conversation_id = payload.get("session_id") or payload.get("thread_id")
+    if not isinstance(conversation_id, str):
+        conversation_id = None
+    pid = env.get(PID_ENV)
+    pid = int(pid) if pid and pid.isdigit() else current.get("pid")
+    if pid != current.get("pid"):
+        current.pop("conversation_id", None)
+    conversation_changed = conversation_id and conversation_id != current.get("conversation_id")
+    # Within one conversation, tool activity only clears a wait.
+    # A new conversation can become visible first through a tool hook.
+    if event in ("pretooluse", "posttooluse") and current.get("state") != "waiting" and not conversation_changed:
         return None
+    if conversation_id:
+        current["conversation_id"] = conversation_id
     if event == "userpromptsubmit":
         # Only under the preview opt-in, like any other free text a hook carries.
         current["prompt"] = prompt or None
@@ -108,7 +118,6 @@ def record(ctx, name, payload, event, error_class, cwd, env, prompt=None):
     get_session = (ctx.get("service") or {}).get("get_session")
     if get_session:
         provider = (get_session(name) or {}).get("provider") or provider
-    pid = env.get(PID_ENV)
     current.update({
         "session": name,
         "provider": provider,
@@ -117,7 +126,7 @@ def record(ctx, name, payload, event, error_class, cwd, env, prompt=None):
         "state": state,
         "reason": reason,
         "reset_at": reset_at,
-        "pid": int(pid) if pid and pid.isdigit() else current.get("pid"),
+        "pid": pid,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     })
     atomic_write(path, json.dumps(current, indent=2) + "\n", mode=0o600)
@@ -175,6 +184,23 @@ def list_agents(base_dir, max_age_hours=DEFAULT_MAX_AGE_HOURS, now=None, is_runn
     return agents
 
 
+def _include_background_tasks(agents, get_session):
+    from .conversation import read_background_tasks
+    from .provider_runtime import _get_auth_home
+
+    for entry in agents:
+        conversation_id = entry.pop("conversation_id", None)
+        name = entry.get("session")
+        entry["background_tasks"] = []
+        if entry.get("state") == "ended" or not get_session or not name:
+            continue
+        session = get_session(name)
+        if not session or entry.get("provider") not in (None, session["provider"]):
+            continue
+        conversation_id = conversation_id or (session.get("conversation") or {}).get("id")
+        entry["background_tasks"] = read_background_tasks(session["provider"], _get_auth_home(session), conversation_id)
+
+
 def handle_agents(rest, ctx):
     # Imported here: this module is loaded by the hook path through
     # agent_notify, and the CLI helpers import provider_runtime, which imports
@@ -197,6 +223,7 @@ def handle_agents(rest, ctx):
             raise CdxError(AGENTS_USAGE)
     agents = list_agents(ctx["service"]["base_dir"], max_age)
     if parsed["json"]:
+        _include_background_tasks(agents, ctx["service"].get("get_session"))
         _write_json(ctx, _json_success("agents", "Agents loaded.", agents=agents, max_age_hours=max_age))
         return 0
     if not agents:

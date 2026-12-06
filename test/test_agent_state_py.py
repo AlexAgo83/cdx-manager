@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from src import agent_notify, agent_state
@@ -185,6 +186,33 @@ class AgentListingTests(unittest.TestCase):
         payload = json.loads("".join(output))
         self.assertEqual((payload["action"], payload["max_age_hours"]), ("agents", 100000))
         self.assertEqual(payload["agents"][0]["session"], "asking")
+        self.assertEqual(payload["agents"][0]["background_tasks"], [])
+
+    def test_cdx_agents_uses_the_current_hook_conversation(self):
+        project = Path(self.base_dir, ".claude", "projects", "example")
+        project.mkdir(parents=True)
+        path = project / "current.jsonl"
+        fixture = Path(__file__).parent / "fixtures" / "conversation" / "claude-background-tasks.jsonl"
+        path.write_bytes(fixture.read_bytes())
+        (project / "saved.jsonl").write_text("{}\n", encoding="utf-8")
+        service = {"base_dir": self.base_dir, "get_session": lambda name: {
+            "provider": "claude", "authHome": self.base_dir, "conversation": {"id": "saved"},
+        }}
+        output = []
+        ctx = {"service": service, "out": output.append}
+        env = {agent_state.PID_ENV: str(os.getpid())}
+
+        def task_ids():
+            output.clear()
+            self.assertEqual(agent_state.handle_agents(["--json"], ctx), 0)
+            row, = json.loads("".join(output))["agents"]
+            self.assertNotIn("conversation_id", row)
+            return [task["tool_use_id"] for task in row["background_tasks"] if task["state"] == "running"]
+
+        agent_state.record(ctx, "work", {"session_id": "current"}, "stop", "", "/project", env)
+        self.assertEqual(task_ids(), ["toolu_monitor", "toolu_agent"])
+        agent_state.record(ctx, "work", {"session_id": "no-transcript"}, "pretooluse", "", "/project", env)
+        self.assertEqual(task_ids(), [])
 
 
 class StateProvisioningTests(unittest.TestCase):

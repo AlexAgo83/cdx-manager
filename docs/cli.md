@@ -817,6 +817,19 @@ History entries expose `conversation_id` and `provider_transcript_match: "conver
 
 `first_user_prompt` contains the first real user text (up to 2,000 characters) from a bounded, redacted transcript read. Provider command wrappers, system reminders, tool results and bare absolute file paths are skipped. Missing, oversized or unavailable evidence leaves the prompt unknown; a supplied initial prompt is used when available.
 
+### Background tasks in conversation pages
+
+`cdx conversation --json` includes a `background_tasks` snapshot from the
+selected transcript, independent of the page's entry limit or cursor. Each task
+has a `kind` (`shell`, `monitor`, `subagent` or `workflow`), a short redacted
+`description`, `tool_use_id`, `started_at`, and `state` (`running`, `completed`,
+`failed` or `stopped`). Terminal Claude tasks also include `ended_at` when known.
+Codex contributes shell commands whose recorded exec begin has no matching end.
+
+The scan reads up to 8 MiB from the end of one file and stops at the most recent
+compaction boundary. An empty list means no task evidence was found within that
+window. Tasks launched before the window are outside its scope.
+
 ### Resolve the conversation of a live Codex process
 
 Consumers such as example-project can request process-scoped resolution without
