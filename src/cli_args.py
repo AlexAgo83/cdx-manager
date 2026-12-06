@@ -531,6 +531,26 @@ def cdx_schema():
                     "platform": "Linux /proc; empty on other platforms or when evidence is unavailable",
                 },
             },
+            "conversation": {
+                "entries": {
+                    "type": "array",
+                    "additional_kinds": {
+                        "turn_end": {"duration_ms": "integer", "running_tasks": "optional object mapping task kinds to counts (Claude)"},
+                        "recap": {"text": "string (Claude)"},
+                        "task_event": {
+                            "state": ["started", "completed", "failed", "killed"],
+                            "task_kind": ["shell", "monitor", "subagent", "workflow", "unknown"],
+                            "description": "string", "tool_use_id": "string|null",
+                            "timeout_ms": "optional integer", "exit_code": "optional integer",
+                            "provider": "claude",
+                        },
+                    },
+                },
+                "current_todo": {"type": "string", "optional": True, "provider": "claude"},
+                "permission_mode": {"type": "string", "optional": True, "provider": "claude"},
+                "pr_links": {"type": "array", "items": {"url": "string", "number": "integer"},
+                             "optional": True, "provider": "claude"},
+            },
         },
         "enums": {
             "permission": {

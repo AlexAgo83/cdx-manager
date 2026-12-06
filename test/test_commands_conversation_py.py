@@ -56,6 +56,82 @@ def test_unsupported_provider_json():
     assert page["background_tasks"] == []
 
 
+def test_cli_claude_terminal_events_and_session_state(tmp_path):
+    conversation_id = "11111111-1111-4111-8111-111111111111"
+    path = tmp_path / ".claude" / "projects" / "example" / f"{conversation_id}.jsonl"
+    path.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "conversation" / "claude-terminal-events.jsonl"
+    path.write_bytes(fixture.read_bytes())
+    session = {"name": "work", "provider": "claude", "authHome": str(tmp_path), "conversation": {"id": conversation_id}}
+
+    def invoke(*args):
+        stdout = io.StringIO()
+        options = {"service": {"get_session": lambda name: session}, "stdout": stdout, "stderr": io.StringIO()}
+        assert main(["conversation", "work", "--json", *args], options) == 0
+        return json.loads(stdout.getvalue())
+
+    full = invoke()
+    state = {
+        "current_todo": "Review [REDACTED]",
+        "permission_mode": "plan",
+        "pr_links": [{"url": f"https://github.com/example/project/pull/{number}", "number": number} for number in (123, 124)],
+    }
+    assert {key: full[key] for key in state} == state
+    assert [entry["text"] for entry in full["entries"] if entry["role"] == "user"] == ["Watch the build."]
+    assert all(value not in json.dumps(full) for value in ("fake-example", "raw output body", "/tmp/tasks"))
+    events = [entry for entry in full["entries"] if "kind" in entry]
+    monitor, shell, first_end, completed, killed, last_end, recap = events
+    assert [entry["kind"] for entry in events] == ["task_event"] * 2 + ["turn_end", "task_event", "task_event", "turn_end", "recap"]
+    assert [(entry["state"], entry["task_kind"], entry["tool_use_id"], entry["description"]) for entry in
+            (monitor, shell, completed, killed)] == [
+        ("started", "monitor", "toolu_watch", "Watch build logs"),
+        ("started", "shell", "toolu_build", "Run the tests"),
+        ("completed", "shell", "toolu_build", "Run the tests"),
+        ("killed", "monitor", "toolu_watch", "Watch build logs"),
+    ]
+    assert monitor["timeout_ms"] == 600000
+    assert completed["exit_code"] == 0
+    assert "exit_code" not in killed
+    assert first_end["duration_ms"] == 3000 and first_end["running_tasks"] == {"monitor": 1, "shell": 1}
+    assert last_end["duration_ms"] == 1000 and "running_tasks" not in last_end
+    assert recap["text"] == "The build passed. [REDACTED]"
+    assert [entry["at"] for entry in events] == [f"2026-12-06T10:00:0{second}Z" for second in (1, 1, 3, 4, 5, 6, 7)]
+    assert [entry["tool_name"] for entry in full["entries"][1:4]] == ["Monitor", "Bash", "TodoWrite"]
+
+    page = invoke("--limit", "1")
+    forward = page["entries"]
+    while page["has_more"]:
+        page = invoke("--cursor", page["next_cursor"], "--limit", "1")
+        forward += page["entries"]
+        assert {key: page[key] for key in state} == state
+    assert forward == full["entries"]
+    page = invoke("--tail", "1")
+    backward = page["entries"]
+    while page["before_cursor"]:
+        page = invoke("--before", page["before_cursor"], "--limit", "1")
+        backward = page["entries"] + backward
+        assert {key: page[key] for key in state} == state
+    assert backward == full["entries"]
+
+    attachment = {"type": "task_status", "taskId": "review", "taskType": "local_agent",
+                  "description": "Review the changes", "status": "in_progress", "deltaSummary": "internal detail"}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "attachment", "attachment": attachment}) + "\n")
+    assert invoke("--cursor", full["next_cursor"])["current_todo"] == "Review the changes"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "attachment", "attachment": {**attachment, "status": "completed"}}) + "\n")
+    page = invoke("--cursor", full["next_cursor"])
+    assert page["entries"] == [] and "current_todo" not in page
+
+
+def test_schema_describes_conversation_terminal_fields():
+    stdout = io.StringIO()
+    assert main(["schema", "--json"], {"stdout": stdout, "stderr": io.StringIO()}) == 0
+    conversation = json.loads(stdout.getvalue())["outputs"]["conversation"]
+    assert set(conversation["entries"]["additional_kinds"]) == {"turn_end", "recap", "task_event"}
+    assert all(conversation[key]["optional"] for key in ("current_todo", "permission_mode", "pr_links"))
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
     conversation_id = "11111111-1111-4111-8111-111111111111"
@@ -93,7 +169,7 @@ def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
         assert tasks[1]["description"] == "[REDACTED] npm test"
         assert tasks[3]["description"] == "Review the build for intermittent failures."
         notice = ("<task-notification><task-id>a01</task-id><tool-use-id>toolu_agent</tool-use-id>"
-                  "<status>failed</status></task-notification>")
+                  "<status>failed</status><exit-code>2</exit-code></task-notification>")
         terminal_record = {"type": "user", "timestamp": "2026-11-04T10:08:00Z",
                            "message": {"role": "user", "content": notice}}
     else:
@@ -106,9 +182,12 @@ def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
     assert invoke("--cursor", page["next_cursor"])["background_tasks"] == tasks
     with path.open("a", encoding="utf-8") as handle:
         handle.write("\n")
-    updated = invoke("--cursor", page["next_cursor"])["background_tasks"]
+    update = invoke("--cursor", page["next_cursor"])
+    updated = update["background_tasks"]
     if provider == "claude":
         assert updated[3] == {**tasks[3], "state": "failed", "ended_at": "2026-11-04T10:08:00Z"}
+        failed, = update["entries"]
+        assert (failed["kind"], failed["state"], failed["task_kind"], failed["exit_code"]) == ("task_event", "failed", "subagent", 2)
     else:
         assert updated == []
 

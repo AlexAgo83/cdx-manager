@@ -42,8 +42,10 @@ def test_claude_harness_records(tmp_path, index, expected):
     path.parent.mkdir(parents=True)
     path.write_text((FIXTURES / "claude-harness.jsonl").read_text().splitlines()[index] + "\n")
     page = read_conversation("claude", str(tmp_path), conversation_id=CONVERSATION)
-    assert [e["text"] for e in page["entries"]] == expected
-    assert all(e["role"] == "user" and e["at"] == "2026-11-04T10:00:00Z" for e in page["entries"])
+    assert [e["text"] for e in page["entries"] if e["role"] == "user"] == expected
+    assert all(e["at"] == "2026-11-04T10:00:00Z" for e in page["entries"])
+    events = [entry for entry in page["entries"] if entry["role"] != "user"]
+    assert [(entry["kind"], entry["state"]) for entry in events] == ([("task_event", "completed")] if index == 0 else [])
     assert "ZmFrZS1pbWFnZQ==" not in json.dumps(page)
 
 
@@ -53,7 +55,7 @@ def test_claude_harness_paging(tmp_path):
     path.write_bytes((FIXTURES / "claude-harness.jsonl").read_bytes())
     transcript = ("claude", tmp_path, path)
     whole = read(transcript)["entries"]
-    assert [e["text"] for e in whole] == [text for texts in HARNESS_EXPECTED for text in texts]
+    assert [e["text"] for e in whole if e["role"] == "user"] == [text for texts in HARNESS_EXPECTED for text in texts]
     cursor, forward = None, []
     while True:
         page = read(transcript, cursor=cursor, limit=1)
@@ -119,8 +121,8 @@ def codex_error_transcript(tmp_path):
 
 
 def test_codex_failed_task_complete_is_a_dated_error(codex_error_transcript):
-    for options in ({}, {"tail": 1}):
-        error, = read(codex_error_transcript, **options)["entries"]
+    for options in ({}, {"tail": 2}):
+        error, end = read(codex_error_transcript, **options)["entries"]
         assert error == {
             "role": "error",
             "text": "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
@@ -131,15 +133,22 @@ def test_codex_failed_task_complete_is_a_dated_error(codex_error_transcript):
             "id": error["id"],
         }
         assert error["id"]
+        assert (end["kind"], end["duration_ms"], end["at"]) == ("turn_end", 1297752, error["at"])
+        assert "running_tasks" not in end
 
 
-def test_codex_normal_task_complete_adds_no_entry(codex_error_transcript):
+@pytest.mark.parametrize("with_duration", [True, False])
+def test_codex_normal_task_complete_uses_recorded_duration(codex_error_transcript, with_duration):
     path = codex_error_transcript[2]
     record = json.loads(path.read_bytes())
     del record["payload"]["error"]
     record["payload"]["last_agent_message"] = "Done."
+    if not with_duration:
+        del record["payload"]["duration_ms"]
     path.write_text(json.dumps(record) + "\n")
-    assert read(codex_error_transcript)["entries"] == []
+    page = read(codex_error_transcript)
+    assert [(e["kind"], e["duration_ms"]) for e in page["entries"]] == ([("turn_end", 1297752)] if with_duration else [])
+    assert not {"current_todo", "permission_mode", "pr_links"}.intersection(page)
 
 
 @pytest.mark.parametrize("kind", ["error", "stream_error"])
@@ -156,9 +165,10 @@ def test_codex_error_and_completion_are_deduplicated_across_pages(codex_error_tr
     with path.open("ab") as handle:
         handle.write(completion)
     resumed = read(codex_error_transcript, cursor=first["next_cursor"])
-    assert resumed["entries"] == []
+    end, = resumed["entries"]
+    assert end["kind"] == "turn_end"
     assert not resumed["has_more"]
-    assert read(codex_error_transcript, tail=1)["entries"] == first["entries"]
+    assert read(codex_error_transcript, tail=2)["entries"] == [*first["entries"], end]
 
     with path.open("ab") as handle:
         handle.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}).encode() + b"\n")
@@ -166,8 +176,8 @@ def test_codex_error_and_completion_are_deduplicated_across_pages(codex_error_tr
     recent = read(codex_error_transcript, tail=1)
     later, = recent["entries"]
     assert later["at"] == "2026-12-06T12:40:00Z"
-    assert read(codex_error_transcript, before=recent["before_cursor"], limit=1)["entries"] == first["entries"]
-    assert read(codex_error_transcript)["entries"] == [*first["entries"], later]
+    assert read(codex_error_transcript, before=recent["before_cursor"], limit=2)["entries"] == [*first["entries"], end]
+    assert read(codex_error_transcript)["entries"] == [*first["entries"], end, later]
 
 
 def test_fixture_and_cursor_resume(transcript):
