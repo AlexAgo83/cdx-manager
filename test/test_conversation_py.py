@@ -88,6 +88,66 @@ def read(transcript, **kwargs):
     return read_conversation(provider, str(home), conversation_id=CONVERSATION, **kwargs)
 
 
+@pytest.fixture
+def codex_error_transcript(tmp_path):
+    path = tmp_path / "sessions" / "2026" / f"rollout-2026-12-06-{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes((FIXTURES / "codex-turn-error.jsonl").read_bytes())
+    return "codex", tmp_path, path
+
+
+def test_codex_failed_task_complete_is_a_dated_error(codex_error_transcript):
+    for options in ({}, {"tail": 1}):
+        error, = read(codex_error_transcript, **options)["entries"]
+        assert error == {
+            "role": "error",
+            "text": "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+                    "visit https://chatgpt.com/settings/usage to purchase more credits or try again at 5:30 PM.",
+            "tool_name": None,
+            "tool_summary": None,
+            "at": "2026-12-06T12:35:35.031Z",
+            "id": error["id"],
+        }
+        assert error["id"]
+
+
+def test_codex_normal_task_complete_adds_no_entry(codex_error_transcript):
+    path = codex_error_transcript[2]
+    record = json.loads(path.read_bytes())
+    del record["payload"]["error"]
+    record["payload"]["last_agent_message"] = "Done."
+    path.write_text(json.dumps(record) + "\n")
+    assert read(codex_error_transcript)["entries"] == []
+
+
+@pytest.mark.parametrize("kind", ["error", "stream_error"])
+def test_codex_error_and_completion_are_deduplicated_across_pages(codex_error_transcript, kind):
+    path = codex_error_transcript[2]
+    completion = path.read_bytes()
+    message = json.loads(completion)["payload"]["error"]["message"]
+    at = "2026-12-06T12:35:34Z"
+    event = {"timestamp": at, "type": "event_msg", "payload": {"type": kind, "message": message}}
+    path.write_bytes(json.dumps(event).encode() + b"\n")
+    first = read(codex_error_transcript)
+    assert [(entry["role"], entry["text"], entry["at"]) for entry in first["entries"]] == [("error", message, at)]
+
+    with path.open("ab") as handle:
+        handle.write(completion)
+    resumed = read(codex_error_transcript, cursor=first["next_cursor"])
+    assert resumed["entries"] == []
+    assert not resumed["has_more"]
+    assert read(codex_error_transcript, tail=1)["entries"] == first["entries"]
+
+    with path.open("ab") as handle:
+        handle.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}).encode() + b"\n")
+        handle.write(json.dumps({**event, "timestamp": "2026-12-06T12:40:00Z"}).encode() + b"\n")
+    recent = read(codex_error_transcript, tail=1)
+    later, = recent["entries"]
+    assert later["at"] == "2026-12-06T12:40:00Z"
+    assert read(codex_error_transcript, before=recent["before_cursor"], limit=1)["entries"] == first["entries"]
+    assert read(codex_error_transcript)["entries"] == [*first["entries"], later]
+
+
 def test_fixture_and_cursor_resume(transcript):
     whole = read(transcript)
     assert whole["status"] == "ok"
