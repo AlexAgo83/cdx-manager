@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from src.conversation import MAX_CURSOR_NAMES_BYTES, MAX_LINE_BYTES, read_conversation
+from src.conversation import MAX_BACKGROUND_TASK_BYTES, MAX_CURSOR_NAMES_BYTES, MAX_LINE_BYTES, read_background_tasks, read_conversation
 from src.errors import CdxError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "conversation"
@@ -86,6 +86,28 @@ def transcript(request, tmp_path):
 def read(transcript, **kwargs):
     provider, home, _ = transcript
     return read_conversation(provider, str(home), conversation_id=CONVERSATION, **kwargs)
+
+
+def test_background_tasks_read_at_most_the_scan_budget(tmp_path):
+    path = tmp_path / ".claude" / "projects" / "example" / f"{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True)
+    fixture = (FIXTURES / "claude-background-tasks.jsonl").read_bytes()
+    compacted, recent = fixture.splitlines(keepends=True)[1:3]
+    with path.open("wb") as handle:
+        handle.write(fixture)
+        handle.write(b" " * MAX_BACKGROUND_TASK_BYTES + b"\n")
+        handle.write(recent)
+
+    with path.open("rb") as handle, patch("src.conversation.open", return_value=handle):
+        with patch.object(handle, "read", wraps=handle.read) as read_bytes:
+            assert read_background_tasks("claude", tmp_path, CONVERSATION) == []
+            assert sum(call.args[0] for call in read_bytes.call_args_list) == MAX_BACKGROUND_TASK_BYTES
+
+    path.write_bytes(fixture + b" " * MAX_LINE_BYTES + b"\n" + compacted + recent)
+    with path.open("rb") as handle, patch("src.conversation.open", return_value=handle):
+        with patch.object(handle, "read", wraps=handle.read) as read_bytes:
+            assert read_background_tasks("claude", tmp_path, CONVERSATION) == []
+            assert read_bytes.call_count == 1
 
 
 @pytest.fixture
@@ -453,7 +475,7 @@ def test_tail_large_transcript_measures_bounded_reads(transcript, record_propert
         def readline(self, size=-1):
             raise AssertionError("Initial tail must use reverse block reads")
 
-    with patch("src.conversation.open", return_value=MeasuredReader()):
+    with patch("src.conversation.open", return_value=MeasuredReader()), patch("src.conversation._background_tasks", return_value=[]):
         page = read(transcript, tail=25)
     record_property("tail_bytes_read", measured["bytes"])
     record_property("transcript_bytes", path.stat().st_size)

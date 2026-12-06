@@ -1,0 +1,8 @@
+{"timestamp":"2026-11-04T10:00:00Z","type":"session_meta","payload":{"id":"11111111-1111-4111-8111-111111111111","cwd":"/workspace"}}
+{"timestamp":"2026-11-04T10:01:00Z","type":"event_msg","payload":{"type":"exec_command_begin","call_id":"call_old","turn_id":"turn-1","command":["sleep","60"],"cwd":"/workspace","parsed_cmd":[],"source":"agent"}}
+{"timestamp":"2026-11-04T10:02:00Z","type":"compacted","payload":{"message":"Context summary","replacement_history":[]}}
+{"timestamp":"2026-11-04T10:03:00Z","type":"event_msg","payload":{"type":"exec_command_begin","call_id":"call_done","turn_id":"turn-2","command":["echo","done"],"cwd":"/workspace","parsed_cmd":[],"source":"agent"}}
+{"timestamp":"2026-11-04T10:04:00Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"call_done","turn_id":"turn-2","command":["echo","done"],"cwd":"/workspace","stdout":"done\n","stderr":"","aggregated_output":"done\n","exit_code":0,"status":"completed","source":"agent"}}
+{"timestamp":"2026-11-04T10:05:00Z","type":"event_msg","payload":{"type":"exec_command_begin","call_id":"call_running","turn_id":"turn-2","command":["tail","-f","build.log"],"cwd":"/workspace","parsed_cmd":[],"source":"agent"}}
+{"timestamp":"2026-11-04T10:05:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_running","output":"Process running with session ID 1234"}}
+{"timestamp":"2026-11-04T10:06:00Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","last_agent_message":"Watching the build."}}

@@ -88,7 +88,7 @@ Every hook event `cdx notify` receives also rewrites one small record for that
 session under `$CDX_HOME/state/agents/<session>.json`, whether alerts are on,
 muted or off. `cdx agents` lists them, so a dashboard, a chat agent or a
 terminal board can ask which sessions are working, waiting for you, done,
-failed or stopped by a usage limit without reading transcripts or terminals:
+failed or stopped by a usage limit:
 
 ```bash
 cdx set work1 --agent-state on   # hooks for state only, no desktop alerts
@@ -113,7 +113,12 @@ headless WSL), since a remote dashboard is exactly what watches those.
 
 `cdx agents --json` returns `{"ok": true, "action": "agents", "max_age_hours": 24,
 "agents": [...]}`, each entry carrying `session`, `provider`, `cwd`, `project`,
-`state`, `reason`, `prompt`, `reset_at`, `pid` and `updated_at` (ISO 8601, UTC).
+`state`, `reason`, `prompt`, `reset_at`, `pid`, `updated_at` (ISO 8601, UTC)
+and `background_tasks`. The latter uses the [conversation task format](cli.md#background-tasks-in-conversation-pages).
+The JSON command uses the current hook's conversation ID where available and
+the recorded profile ID for older rows. Ended sessions and rows without an exact
+local transcript get an empty list. A client can combine the hook state with
+tasks in the `running` state to show when a turn has left background work active.
 `prompt` is the head of the last prompt, at most 120 characters, and only for
 sessions with `--notify-preview on`; otherwise it is `null`. Records older than
 the maximum age are deleted when listed.

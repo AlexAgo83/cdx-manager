@@ -13,6 +13,7 @@ from .interactive_usage import conversation_transcript, resolve_transcript
 
 MAX_LINE_BYTES = 1024 * 1024
 MAX_PAGE_BYTES = 8 * 1024 * 1024
+MAX_BACKGROUND_TASK_BYTES = 8 * 1024 * 1024
 MAX_CURSOR_NAMES_BYTES = 2048
 REDACTED = "[REDACTED]"
 
@@ -373,6 +374,145 @@ def _reverse_records(handle, end, floor=0):
         yield 0, line_end, prefix, length
 
 
+_CLAUDE_TASK_KINDS = {"Bash": "shell", "Monitor": "monitor", "Agent": "subagent", "Task": "subagent", "Workflow": "workflow"}
+_CLAUDE_TASK_STATES = {"completed": "completed", "failed": "failed", "killed": "stopped"}
+_TASK_NOTIFICATION = re.compile(r"\s*<task-notification>((?:(?!</task-notification>).)*)</task-notification>\s*", re.S)
+_TASK_NOTIFICATION_FIELD = re.compile(r"<(task-id|tool-use-id|status)>\s*([^<>]+?)\s*</\1>")
+
+
+def _start_background_task(tasks, identifier, kind, description, fallback, stamp):
+    if not isinstance(identifier, str) or not identifier or identifier in tasks:
+        return
+    description = description if isinstance(description, str) and description.strip() else fallback
+    description = description if isinstance(description, str) else ""
+    head = " ".join(_redact(description).split())[:120]
+    tasks[identifier] = {"kind": kind, "description": head, "started_at": stamp,
+                         "state": "running", "tool_use_id": identifier}
+
+
+def _finish_background_task(tasks, identifier, state, stamp):
+    if isinstance(identifier, str) and identifier in tasks and tasks[identifier]["state"] == "running":
+        tasks[identifier]["state"] = state
+        if stamp is not None:
+            tasks[identifier]["ended_at"] = stamp
+
+
+def _claude_background_tasks(record, tasks, aliases, stamp):
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    if not isinstance(blocks, list):
+        return
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if record.get("type") == "assistant" and block.get("type") == "tool_use":
+            name, identifier, inputs = block.get("name"), block.get("id"), block.get("input")
+            if not isinstance(inputs, dict) or not isinstance(name, str):
+                continue
+            if name == "TaskStop":
+                target = inputs.get("task_id") or inputs.get("shell_id")
+                if isinstance(target, str):
+                    _finish_background_task(tasks, aliases.get(target, target), "stopped", stamp)
+            elif name in _CLAUDE_TASK_KINDS and (name in ("Monitor", "Workflow") or inputs.get("run_in_background") is True):
+                _start_background_task(tasks, identifier, _CLAUDE_TASK_KINDS[name], inputs.get("description"),
+                                       inputs.get("command") or inputs.get("prompt"), stamp)
+                if isinstance(identifier, str) and identifier in tasks and isinstance(inputs.get("name"), str):
+                    aliases[inputs["name"]] = identifier
+        elif record.get("type") == "user" and block.get("type") == "tool_result":
+            identifier, result = block.get("tool_use_id"), record.get("toolUseResult")
+            if isinstance(identifier, str) and identifier in tasks and isinstance(result, dict):
+                for key in ("backgroundTaskId", "taskId", "agentId"):
+                    if isinstance(result.get(key), str):
+                        aliases[result[key]] = identifier
+        elif record.get("type") == "user" and block.get("type") == "text":
+            notice = _TASK_NOTIFICATION.fullmatch(block["text"]) if isinstance(block.get("text"), str) else None
+            if notice:
+                fields = dict(_TASK_NOTIFICATION_FIELD.findall(notice[1]))
+                identifier = fields.get("tool-use-id") or aliases.get(fields.get("task-id"))
+                if identifier in tasks:
+                    if fields.get("task-id"):
+                        aliases[fields["task-id"]] = identifier
+                    if state := _CLAUDE_TASK_STATES.get(fields.get("status")):
+                        _finish_background_task(tasks, identifier, state, stamp)
+
+
+def _background_tasks(handle, end, provider):
+    if provider == "claude":
+        markers = (b'"compact_boundary"', b'"tool_use"', b'"backgroundTaskId"', b'"taskId"', b'"agentId"', b'<task-notification>')
+    elif provider == "codex":
+        markers = (b'"compacted"', b'"context_compacted"', b'"exec_command_begin"', b'"exec_command_end"')
+    else:
+        return []
+    records = []
+    for _, _, prefix, length in _reverse_records(handle, end, max(0, end - MAX_BACKGROUND_TASK_BYTES)):
+        if not any(marker in prefix for marker in markers):
+            continue
+        if length > MAX_LINE_BYTES:
+            head = prefix.decode("utf-8", errors="replace")
+            if (_prefix_string(head, "type") == "compacted" and provider == "codex"
+                    or provider == "claude" and _prefix_string(head, "type") == "system"
+                    and _prefix_string(head, "subtype") == "compact_boundary"):
+                break
+            continue
+        if not prefix.endswith(b"\n"):
+            continue
+        try:
+            record = json.loads(prefix)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        kind = record.get("type")
+        if provider == "claude":
+            if kind == "system" and record.get("subtype") == "compact_boundary":
+                break
+            if kind in ("assistant", "user"):
+                records.append(record)
+        elif kind == "compacted":
+            break
+        elif kind == "event_msg" and isinstance(payload := record.get("payload"), dict):
+            if payload.get("type") == "context_compacted":
+                break
+            if payload.get("type") in ("exec_command_begin", "exec_command_end"):
+                records.append(record)
+
+    tasks, aliases = {}, {}
+    for record in reversed(records):
+        stamp = record.get("timestamp")
+        if not isinstance(stamp, str):
+            stamp = None
+        if provider == "claude":
+            _claude_background_tasks(record, tasks, aliases, stamp)
+        else:
+            payload = record["payload"]
+            identifier = payload.get("call_id")
+            if not isinstance(identifier, str):
+                continue
+            if payload["type"] == "exec_command_end":
+                tasks.pop(identifier, None)
+            else:
+                command = payload.get("command")
+                if isinstance(command, list):
+                    command = " ".join(part for part in command if isinstance(part, str))
+                _start_background_task(tasks, identifier, "shell", payload.get("description"), command, stamp)
+    return list(tasks.values())
+
+
+def read_background_tasks(provider, auth_home, conversation_id):
+    """Read task evidence for an exact conversation without building a page."""
+    if provider not in ("claude", "codex") or not isinstance(conversation_id, str) or not conversation_id:
+        return []
+    path = conversation_transcript(provider, auth_home, conversation_id)
+    if path:
+        try:
+            with open(path, "rb") as handle:
+                return _background_tasks(handle, os.fstat(handle.fileno()).st_size, provider)
+        except OSError:
+            pass
+    return []
+
+
 def _repeats_codex_error(handle, start, payload):
     # Look back from the record itself so forward, resumed and reverse reads agree.
     message = _codex_error_message(payload)
@@ -588,7 +728,7 @@ def _read_conversation_any(provider, auth_home=None, *, conversation_id=None, st
     resolution, evidence = resolve_process_conversation(provider, auth_home, pid=pid, process_identity=process_identity,
                                                         remote_endpoint=remote_endpoint)
     page = {"status": "unavailable", "provider": provider, "entries": [], "next_cursor": None,
-            "has_more": False, "resolution_scope": None, **resolution}
+            "has_more": False, "background_tasks": [], "resolution_scope": None, **resolution}
     if tail is not None or before is not None:
         page["before_cursor"] = None
     # Process pagination remains disabled: an unbound explicit-ID or recency
@@ -635,7 +775,7 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
             raise CdxError("Conversation --since must be an ISO timestamp.") from None
     scope = None if _transcript is not None else {"cwd": os.path.realpath(os.path.expanduser(cwd or os.getcwd())), "since": started_at}
     page = {"status": "ok", "reason": None, "provider": provider, "entries": [], "next_cursor": None, "has_more": False,
-            "resolution_method": None, "resolution_scope": None}
+            "background_tasks": [], "resolution_method": None, "resolution_scope": None}
     if tail is not None or before is not None:
         page["before_cursor"] = None
     if provider not in PROVIDERS or provider == "ollama":
@@ -662,6 +802,7 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
             if _file_identity is not None and (stat.st_dev, stat.st_ino) != _file_identity:
                 return {**page, "status": "unavailable", "reason": "evidence_changed"}
             identity = hashlib.sha256(f"{provider}:{os.path.realpath(path)}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+            page["background_tasks"] = _background_tasks(handle, stat.st_size, provider)
             if tail is not None or before is not None:
                 return _read_tail(handle, stat, identity, provider, page, tail if tail is not None else limit, before)
             offset, index, names = 0, 0, {}

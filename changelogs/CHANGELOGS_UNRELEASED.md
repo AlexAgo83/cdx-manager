@@ -1,5 +1,9 @@
 # Unreleased
 
+## Interactive background tasks
+
+- Add `background_tasks` to `cdx conversation --json` pages and `cdx agents --json` rows. Report Claude background tool lifecycles and Codex shell executions with a recorded start and no end, using a bounded scan of the selected transcript.
+
 ## Send files to a session
 
 - Add repeatable `cdx send --file PATH` attachments. Copy regular files up to 20 MB from the working tree or a temporary directory to the directory set by `cdx config send-uploads` or `CDX_SEND_UPLOAD_DIR`.
