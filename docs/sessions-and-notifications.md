@@ -254,7 +254,7 @@ providers report a `null` scope. A missing explicit ID still reports
 
 The normal cdx JSON envelope includes `status`, `reason`, `provider`, `session`,
 `entries`, `next_cursor`, and `has_more`. Each entry has exactly `role`
-(`user`, `assistant`, or `tool`), `text`, `tool_name`, `tool_summary`, `at`, and
+(`user`, `assistant`, `tool`, or `error`), `text`, `tool_name`, `tool_summary`, `at`, and
 `id`. Missing values are `null`; normal tool text is empty. Entries follow file and
 content-block order, with stable IDs for the same file position. Timestamps are
 provider timestamps when valid. Tool calls/results have a name and a short
@@ -267,12 +267,19 @@ opening credential stores. Review conversation text before sharing: arbitrary
 unlabelled sensitive prose cannot be identified automatically.
 
 Pass `next_cursor` unchanged as `--cursor` to fetch the next page or poll for new
-entries. `--limit` bounds entries (default 100, range 1–1000). Reading seeks to
-the saved byte position rather than replaying history, and stops scanning after
-8 MiB per call, finishing the current record when it crosses that budget.
+entries. `--limit` bounds entries (default 100, range 1–1000). Forward scanning
+starts at the saved byte position and stops after 8 MiB per call, finishing
+the current record when it crosses that budget.
 A page may be empty while still returning a usable cursor. Poll on a
 timer: `has_more` means unread bytes, which can include an incomplete final line
 that will only become readable after the provider appends its newline.
+
+Codex errors appear with `role: "error"`, the redacted error message in `text`,
+and the event's timestamp in `at`. The reader accepts `event_msg` records with
+an `error` or `stream_error` payload, or a `task_complete` payload containing an
+error message. A successful completion adds no entry. Identical messages in
+the same turn use their first occurrence within an 8 MiB lookback, which also
+applies when resuming from a cursor or reading backwards.
 
 Start near the present with `cdx conversation work --tail 100 --json`.
 `--tail N` returns the last N normalized entries (1–1000) in chronological order.
@@ -302,11 +309,11 @@ anchors. Replacement, truncation or a detected in-place rewrite returns
 forward cursors, transcripts must be append-only: bounded boundary checks cannot
 detect every arbitrary edit elsewhere in a file that also grows.
 
-Codex response items and Claude-compatible JSONL transcripts (Claude and
-Antigravity) are supported through the existing transcript resolver. Only
-`response_item` records from Codex and `user`/`assistant` records with `message`
-from Claude-compatible transcripts are read, including their tool blocks. All
-other record types are ignored, even when they repeat conversation content. Missing or
+Codex rollouts and Claude-compatible JSONL transcripts (Claude and
+Antigravity) are supported through the existing transcript resolver. Codex
+`response_item` records and Claude-compatible `user`/`assistant` records with
+`message` supply conversation text and tool blocks. Other bookkeeping events
+are ignored, even when they repeat conversation content. Missing or
 unreadable files return `status: "unavailable"` with a reason. Ollama's terminal
 capture does not reliably identify message roles and returns
 `status: "unsupported"`, including when no capture exists. A transcript record

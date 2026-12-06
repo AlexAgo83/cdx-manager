@@ -78,6 +78,18 @@ def _conversation_record(provider, kind):
     return kind == "response_item" if provider == "codex" else kind in ("user", "assistant", "attachment")
 
 
+def _codex_error_message(payload):
+    kind = payload.get("type")
+    if kind == "task_complete":
+        error = payload.get("error")
+    elif kind in ("error", "stream_error"):
+        error = payload
+    else:
+        return None
+    message = error.get("message") if isinstance(error, dict) else None
+    return message if isinstance(message, str) and message.strip() else None
+
+
 AGY_STEPS = ("USER_INPUT", "PLANNER_RESPONSE")
 
 
@@ -161,7 +173,8 @@ def _claude_user_content(content):
 def _entries(provider, record, names):
     if not isinstance(record, dict):
         return []
-    if not _conversation_record(provider, record.get("type")):
+    event = provider == "codex" and record.get("type") == "event_msg"
+    if not event and not _conversation_record(provider, record.get("type")):
         return []
     # Claude Code marks its own user-role notes (image size hints, caveats) as isMeta, and
     # also the operator's messages delivered through cdx's channel: keep only those.
@@ -184,6 +197,9 @@ def _entries(provider, record, names):
         message = record.get("message")
     if not isinstance(message, dict):
         return []
+    if event:
+        error = _codex_error_message(message)
+        return [_entry("error", error, at=stamp)] if error else []
     kind = message.get("type")
     if isinstance(kind, str) and (kind.endswith("_call") or kind.endswith("_call_output")):
         result = kind.endswith("output")
@@ -332,11 +348,11 @@ def _encode_cursor(handle, identity, offset, index, names):
     return base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
 
 
-def _reverse_records(handle, end):
+def _reverse_records(handle, end, floor=0):
     """Yield line positions and bounded prefixes, including an incomplete tail."""
     position, line_end, length, prefix = end, end, 0, b""
-    while position:
-        start = max(0, position - REVERSE_BLOCK_BYTES)
+    while position > floor:
+        start = max(floor, position - REVERSE_BLOCK_BYTES)
         handle.seek(start)
         block = handle.read(position - start)
         right = len(block)
@@ -353,18 +369,54 @@ def _reverse_records(handle, end):
             line_end = start + left
             length, prefix, right = 1, b"\n", newline
         position = start
-    if length:
+    if length and floor == 0:
         yield 0, line_end, prefix, length
 
 
-def _record_entries(provider, prefix, length, names):
+def _repeats_codex_error(handle, start, payload):
+    # Look back from the record itself so forward, resumed and reverse reads agree.
+    message = _codex_error_message(payload)
+    turn = payload.get("turn_id")
+    position = handle.tell()
+    try:
+        for _, _, prefix, length in _reverse_records(handle, start, max(0, start - MAX_PAGE_BYTES)):
+            if length > MAX_LINE_BYTES or b'"event_msg"' not in prefix:
+                continue
+            try:
+                record = json.loads(prefix)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("type") != "event_msg":
+                continue
+            previous = record.get("payload")
+            if not isinstance(previous, dict):
+                continue
+            kind = previous.get("type")
+            if kind in ("task_started", "turn_started", "turn_aborted"):
+                return False
+            previous_turn = previous.get("turn_id")
+            same_turn = not (turn and previous_turn and turn != previous_turn)
+            if same_turn and message == _codex_error_message(previous):
+                return True
+            if kind == "task_complete":
+                return False
+        return False
+    finally:
+        handle.seek(position)
+
+
+def _record_entries(handle, start, provider, prefix, length, names):
     if length > MAX_LINE_BYTES:
         entry = _oversized_entry(provider, prefix, names)
         return [entry] if entry is not None else []
     try:
-        return _entries(provider, json.loads(prefix), names)
+        record = json.loads(prefix)
+        entries = _entries(provider, record, names)
     except (ValueError, UnicodeError, RecursionError):
         return []
+    if entries and entries[0]["role"] == "error" and _repeats_codex_error(handle, start, record["payload"]):
+        return []
+    return entries
 
 
 class _NameLookups(dict):
@@ -424,7 +476,7 @@ def _read_tail(handle, stat, identity, provider, page, count, before):
                 forward_end = (start, 0)
                 continue
         local_names = _NameLookups()
-        entries = _record_entries(provider, prefix, length, local_names)
+        entries = _record_entries(handle, start, provider, prefix, length, local_names)
         if start == end and stop_index and stop_index >= len(entries):
             return {**page, "status": "reset_required", "reason": "invalid_or_stale_cursor"}
         if remaining:
@@ -452,7 +504,7 @@ def _read_tail(handle, stat, identity, provider, page, count, before):
         earliest = (0, 0)
     names = dict(reversed(list(names.items())))
     for start, prefix, length, lower, upper in reversed(selected):
-        entries = _record_entries(provider, prefix, length, names)
+        entries = _record_entries(handle, start, provider, prefix, length, names)
         for index in range(lower, upper):
             entry = entries[index]
             entry["id"] = f"{identity[:16]}:{start}:{index}"
@@ -649,10 +701,7 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
                 else:
                     if not line or not line.endswith(b"\n"):
                         break
-                    try:
-                        entries = _entries(provider, json.loads(line), names)
-                    except (ValueError, UnicodeError):
-                        entries = []
+                    entries = _record_entries(handle, start, provider, line, len(line), names)
                 scanned += handle.tell() - start
                 for block_index in range(index, len(entries)):
                     entry = entries[block_index]
