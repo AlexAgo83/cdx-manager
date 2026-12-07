@@ -181,6 +181,18 @@ def parse_ro_inputs(values):
     return inputs
 
 
+def configured_private_paths(source, *, extra_names=()):
+    for name, value in source.items():
+        if value and (name in ("CDX_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR",
+                               "XDG_CONFIG_HOME",
+                               "GH_CONFIG_DIR", "DOCKER_CONFIG", "KUBECONFIG", "SSH_AUTH_SOCK",
+                               "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GOOGLE_APPLICATION_CREDENTIALS",
+                               "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", *extra_names)
+                      or (name.endswith(("_PATH", "_FILE", "_DIR"))
+                          and re.search(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", name))):
+            yield from (Path(part).expanduser() for part in value.split(os.pathsep) if part)
+
+
 def validate_ro_inputs(inputs, tree, *, source=None, protected_paths=()):
     """Validate on the execution host without traversing input contents."""
     if not inputs:
@@ -195,13 +207,7 @@ def validate_ro_inputs(inputs, tree, *, source=None, protected_paths=()):
     protected += list(home.glob(".*"))
     protected += [Path(path) for path in ("/proc", "/sys", "/dev", "/run", "/etc/shadow", "/etc/gshadow", "/etc/ssh", "/etc/ssl/private", "/etc/krb5.keytab")]
     protected += [home / name for name in (".config", ".local", ".ssh", ".aws", ".azure", ".codex", ".claude", ".gemini", ".gnupg")]
-    for name, value in source.items():
-        if value and (name in ("CDX_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR",
-                               "XDG_CONFIG_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DOCKER_CONFIG",
-                               "KUBECONFIG", "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE")
-                      or (name.endswith(("_PATH", "_FILE", "_DIR"))
-                          and re.search(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", name))):
-            protected.extend(Path(part).expanduser() for part in value.split(os.pathsep) if part)
+    protected.extend(configured_private_paths(source, extra_names=("XDG_DATA_HOME",)))
     protected = [path.resolve() for path in protected]
     validated = {}
     for name, value in inputs.items():
@@ -217,6 +223,130 @@ def validate_ro_inputs(inputs, tree, *, source=None, protected_paths=()):
             raise RuntimeError("--ro-input overlaps the workspace, configuration, state or credentials: " + value)
         validated[name] = str(path)
     return validated
+
+
+def private_tool_entry(name):
+    return bool(re.fullmatch(
+        r"(?:\.(?:cdx|codex|claude|config|ssh|aws|azure|gemini|gnupg|git|kube|docker|cache|"
+        r"npmrc|pypirc|netrc|git-credentials|env(?:\..*)?)|keyrings|id_(?:rsa|dsa|ecdsa|ed25519)|"
+        r"(?:auth|oauth|credentials?|secrets?|tokens?|passwords?)(?:\.(?:json|toml|ya?ml|ini|txt|db))?|"
+        r".+\.(?:key|p12|pfx)|(?:private|id_|.*secret|.*key).*\.pem)", name.lower()
+    ))
+
+
+def tool_link_route(link):
+    """Track symlinks needed to reach the executable at its original path."""
+    path = Path(link.anchor)
+    remaining = list(link.parts[1:])
+    aliases = {}
+    while remaining:
+        part, *remaining = remaining
+        if part == "..":
+            path = path.parent
+            continue
+        entry = path / part
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            # resolve(strict=True) also rejects loops and dangling links.
+            aliases[entry] = (entry.resolve(strict=True), info.st_uid)
+            target = entry.readlink()
+            if target.is_absolute():
+                path = Path(target.anchor)
+                target = target.relative_to(path)
+            remaining = [*target.parts, *remaining]
+        else:
+            path = entry
+    return path, aliases
+
+
+def private_tool_paths(home, source, protected_paths):
+    protected = set()
+    defaults = (".cdx", ".config", ".ssh", ".codex", ".claude", ".gemini", ".aws", ".azure",
+                ".gnupg", ".kube", ".docker", ".cache", ".local/state", ".local/share/keyrings")
+    for path in (*configured_private_paths(source, extra_names=("XDG_STATE_HOME", "XDG_CACHE_HOME")),
+                 *map(Path, protected_paths), *(home / name for name in defaults)):
+        protected.add(path.absolute())
+        try:
+            protected.add(path.resolve())
+        except (OSError, RuntimeError):
+            continue
+    return protected
+
+
+def overlaps_paths(path, protected):
+    return any(path == other or path in other.parents or other in path.parents for other in protected)
+
+
+def tool_link_mounts(home, paths, protected):
+    local_bin = home / ".local/bin"
+    if local_bin not in paths:
+        return [], {}
+    uid = os.getuid()
+
+    def safe_path(path):
+        if home not in path.parents:
+            return False
+        parts = path.relative_to(home).parts
+        # Hidden home trees are private unless they are known tool locations.
+        return (all(not (part.startswith(".") and part not in
+                         {".local", ".npm-global", ".npm-packages", ".nvm", ".cargo", ".rustup", ".venv"})
+                    and not private_tool_entry(part) and part.lower() not in {"state", "logs", "cache"}
+                    for part in parts)
+                and not overlaps_paths(path, protected))
+
+    def overlaps_private_entry(directory):
+        def fail(error):
+            raise error
+
+        return any(private_tool_entry(name)
+                   for _, directories, files in os.walk(directory, onerror=fail)
+                   for name in (*directories, *files))
+
+    directories = {}
+    selected = set()
+    links = {}
+    mounted = [path.resolve() for path in paths]
+    for link in sorted(local_bin.iterdir()):
+        try:
+            if not link.is_symlink():
+                continue
+            target, route = tool_link_route(link)
+            info = target.stat()
+            if (not safe_path(target) or not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                    or not os.access(target, os.X_OK)
+                    or any(owner != uid or not safe_path(alias) or not safe_path(resolved)
+                           for alias, (resolved, owner) in route.items())):
+                continue
+            if not any(target.is_relative_to(path) for path in mounted):
+                directory = target.parent
+                # Pick the package or venv root for entry points under bin/.
+                containers = {"share", "lib", "opt", "tools", "venvs", "node_modules"}
+                if (directory.name == "bin" and home in directory.parent.parents
+                        and directory.parent.name not in {".local", ".npm-global", ".npm-packages", ".cargo", *containers}):
+                    directory = directory.parent
+                # npm entry points can live several directories below the package.
+                for parent in target.parents:
+                    scope = parent.parent
+                    if ((scope.name == "node_modules" and not parent.name.startswith("@"))
+                            or (scope.name.startswith("@") and scope.parent.name == "node_modules")):
+                        directory = parent
+                        break
+                # A standalone executable in a shared container needs only a file bind.
+                if directory == home or directory.name in containers:
+                    directory = target
+                if directory not in directories:
+                    directories[directory] = (safe_path(directory) and directory.stat().st_uid == uid
+                                              and (directory == target or not overlaps_private_entry(directory)))
+                if not directories[directory]:
+                    continue
+                selected.add(directory)
+            links.update({alias: resolved for alias, (resolved, _) in route.items()})
+        except (OSError, RuntimeError):
+            # Missing or unreadable installs should not prevent unrelated tools from launching.
+            continue
+    aliases = {alias: resolved for alias, resolved in links.items()
+               if not any(alias.is_relative_to(path) for path in (*mounted, *selected))}
+    return sorted(path for path in selected if not selected.intersection(path.parents)), aliases
 
 
 def gpu_passthrough() -> tuple[list[str], dict]:
@@ -255,8 +385,8 @@ def gpu_passthrough() -> tuple[list[str], dict]:
 def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: bool = True,
                     gpu: bool = False, source: dict | None = None, auth_home: str = "", provider: str = "", observation_home: str = "", ollama_relay: str = "", claude_token_stdin: bool = False, conversation_home: str = "", settings_paths: tuple[str, ...] = (), ro_inputs: dict | None = None, protected_paths: tuple[str, ...] = (), signal_path: str = "") -> tuple[list[str], dict]:
     source = os.environ if source is None else source
-    inputs = validate_ro_inputs(ro_inputs or {}, tree, source=source,
-                                protected_paths=(*protected_paths, *filter(None, (auth_home, observation_home, conversation_home))))
+    private_paths = (*protected_paths, *settings_paths, *filter(None, (auth_home, observation_home, conversation_home)))
+    inputs = validate_ro_inputs(ro_inputs or {}, tree, source=source, protected_paths=private_paths)
     env = clean_env(source)
     binary = shutil.which(command[0], path=env["PATH"])
     bwrap = shutil.which("bwrap", path=source.get("PATH"))
@@ -289,12 +419,18 @@ def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: 
     # An allowlist avoids overlooking another secret file or a credential symlink.
     paths = [Path(p) for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64")]
     home = Path.home()
-    paths += [home / ".nvm", home / ".local/bin", home / ".local/share/claude",
-              home / ".local/share/uv", home / ".local/share/pipx", home / ".local/pipx",
-              home / ".local/lib", home / ".cargo/bin"]
+    paths = [path for path in paths if path.exists()]
+    tool_protected = private_tool_paths(home, source, (tree, CACHE, *private_paths))
+    paths += [path for path in (home / ".nvm", home / ".local/share/claude", home / ".local/share/uv/python",
+                                home / ".local/lib", home / ".cargo/bin", home / ".local/bin")
+              if path.is_dir() and path.resolve() == path and path.stat().st_uid == os.getuid()
+              and not overlaps_paths(path, tool_protected)]
+    tool_paths, tool_aliases = tool_link_mounts(home, paths, tool_protected)
+    paths.extend(tool_paths)
     for path in paths:
-        if path.exists():
-            args += ["--ro-bind", str(path), str(path)]
+        args += ["--ro-bind", str(path), str(path)]
+    for alias, target in tool_aliases.items():
+        args += ["--symlink", str(target), str(alias)]
     for path in ("/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ld.so.cache",
                  "/etc/fonts", "/etc/passwd", "/etc/group", "/etc/alternatives"):
         if Path(path).exists() and not (online and path == "/etc/resolv.conf"):
@@ -305,7 +441,7 @@ def sandbox_command(command: list[str], tree: Path, *, network: bool, writable: 
         env.update(gpu_env)
     # Fail closed for a provider installed outside the explicitly permitted toolchains.
     resolved = Path(binary).resolve()
-    if not any(resolved.is_relative_to(p.resolve()) for p in paths if p.exists()):
+    if not any(resolved.is_relative_to(p.resolve()) for p in paths):
         raise RuntimeError("Executable is outside the permitted toolchains: " + str(resolved))
     args += ["--bind", str(CACHE), "/cache", "--bind" if writable else "--ro-bind", str(tree), str(tree)]
     if signal_path:
