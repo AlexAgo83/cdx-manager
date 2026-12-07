@@ -20,11 +20,12 @@ TOKEN = 'fake-claude-setup-credential'
 
 
 @pytest.fixture
-def claude_worker(worker, tmp_path, monkeypatch):  # noqa: F811
+def claude_worker(worker, monkeypatch):  # noqa: F811
     monkeypatch.setenv('FAKE_ISOLATE', '1')
+    bindir = Path.home() / '.local/bin'
     # The fake confinement runner maps only the disposable HOME. Production uses
     # bubblewrap mounts and namespaces; these assertions inspect its input.
-    (tmp_path / 'bin' / 'bwrap').write_text('''#!/usr/bin/env python3
+    (bindir / 'bwrap').write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
@@ -39,7 +40,7 @@ with open(os.environ['FAKE_ARGV'], 'a') as log:
 command = args[args.index('--')+1:]
 os.execv(command[0], command)
 ''')
-    binary = tmp_path / 'bin' / 'claude'
+    binary = bindir / 'claude'
     binary.write_text('''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path

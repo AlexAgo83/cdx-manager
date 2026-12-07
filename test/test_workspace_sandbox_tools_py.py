@@ -205,7 +205,7 @@ with sqlite3.connect(db) as connection:
 
 def test_user_toolchains_are_mounted_read_only_and_discoverable(tmp_path, implementation, monkeypatch):
     home = tmp_path / 'operator'
-    for name in ('.local/bin', '.local/lib/python3.12/site-packages', '.local/share/pipx', '.local/pipx',
+    for name in ('.local/bin', '.local/lib/python3.12/site-packages', '.local/share/uv/python',
                  '.cargo/bin', '.nvm/versions/node/v9.11.2/bin', '.nvm/versions/node/v22.1.0/bin', '.ssh'):
         (home / name).mkdir(parents=True)
     monkeypatch.setenv('HOME', str(home))
@@ -216,10 +216,132 @@ def test_user_toolchains_are_mounted_read_only_and_discoverable(tmp_path, implem
     implementation.sandbox_command.__globals__['CACHE'] = cache
     monkeypatch.setattr(shutil, 'which', lambda name, path=None: '/usr/bin/' + name)
     args, env = implementation.sandbox_command(['python3'], tree, network=False, source={'PATH': '/usr/bin'})
-    for name in ('.local/lib', '.local/share/pipx', '.local/pipx', '.cargo/bin'):
+    for name in ('.local/lib', '.local/share/uv/python', '.cargo/bin'):
         index = args.index(str(home / name))
         assert args[index - 1:index + 2] == ['--ro-bind', str(home / name), str(home / name)]
     assert str(home) not in args and str(home / '.ssh') not in args
     assert env['PYTHONPATH'] == str(home / '.local/lib/python3.12/site-packages')
     assert env['PATH'].split(os.pathsep) == ['/usr/bin', str(home / '.cargo/bin'),
                                              str(home / '.nvm/versions/node/v22.1.0/bin'), str(home / '.local/bin')]
+
+
+@pytest.fixture
+def linked_tools(tmp_path, implementation, monkeypatch):
+    home = tmp_path / 'operator'
+    local_bin = home / '.local/bin'
+    local_bin.mkdir(parents=True)
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setitem(implementation.sandbox_command.__globals__, 'CACHE', tmp_path / 'cache')
+    tree = tmp_path / 'checkout'
+    tree.mkdir()
+
+    def executable(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        path.chmod(0o755)
+        return path
+
+    cdx = home / '.local/share/cdx-manager/1.2.3'
+    executable(cdx / 'bin/cdx', '#!/bin/sh\ncat "$(dirname "$(readlink -f "$0")")/../VERSION"\n')
+    (cdx / 'VERSION').write_text('1.2.3\n')
+    (cdx.parent / 'current').symlink_to(cdx, target_is_directory=True)
+    (local_bin / 'cdx').symlink_to('../share/cdx-manager/current/bin/cdx')
+
+    pipx = home / '.local/share/pipx/venvs/example'
+    python = shutil.which('python3', path=os.defpath)
+    subprocess.run([python, '-m', 'venv', '--without-pip', str(pipx)], check=True)
+    executable(pipx / 'bin/pipx-example', f'#!{pipx}/bin/python\nimport sys\nprint(sys.prefix)\n')
+    (local_bin / 'pipx-example').symlink_to(pipx / 'bin/pipx-example')
+    executable(pipx.parent / 'unrelated/bin/unused', '#!/bin/sh\nexit 0\n')
+
+    uv = home / '.local/share/uv/tools/example'
+    (local_bin / 'uv-example').symlink_to(executable(uv / 'bin/example', '#!/bin/sh\necho uv\n'))
+    npm = home / '.npm-global/lib/node_modules/@scope/example'
+    (local_bin / 'logics-manager').symlink_to(executable(npm / 'dist/cli.mjs', '#!/bin/sh\necho npm\n'))
+
+    blocked = {
+        'cdx-state': home / '.cdx/bin/example',
+        'config': home / '.config/bin/example',
+        'pipx-logs': pipx.parent.parent / 'logs/example',
+        'outside': tmp_path / 'outside/bin/example',
+        'auth-file': home / 'tools/with-auth/bin/example',
+        'config-override': home / 'tools/custom-config/bin/example',
+        'state-alias': home / 'tools/redirected-state/bin/example',
+    }
+    for name, path in blocked.items():
+        (local_bin / name).symlink_to(executable(path, '#!/bin/sh\nexit 0\n'))
+    (blocked['auth-file'].parents[1] / 'auth.json').write_text('{"value": "fake credential"}\n')
+    (home / '.local/state').symlink_to(blocked['state-alias'].parents[1], target_is_directory=True)
+    (local_bin / 'dangling').symlink_to(home / 'missing')
+    (local_bin / 'cycle').symlink_to('cycle')
+    source = {'PATH': os.defpath, 'XDG_DATA_HOME': str(home / '.local/share'),
+              'XDG_CONFIG_HOME': str(blocked['config-override'].parents[1])}
+    return home, tree, source, (cdx, pipx, uv, npm), blocked
+
+
+def test_linked_tool_mounts_use_only_selected_installations(linked_tools, implementation, monkeypatch):
+    home, tree, source, packages, blocked = linked_tools
+    which = shutil.which
+    monkeypatch.setattr(shutil, 'which', lambda name, path=None: '/usr/bin/bwrap'
+                        if name == 'bwrap' else which(name, path=path))
+    args, _ = implementation.sandbox_command(['cdx'], tree, network=False, source=source)
+    mounts = {Path(args[i + 1]) for i, arg in enumerate(args) if arg == '--ro-bind'}
+    assert {path for path in mounts if path.is_relative_to(home)} == {home / '.local/bin', *packages}
+    assert args[-1] == str(home / '.local/bin/cdx')
+    alias = args.index('--symlink')
+    assert args[alias + 1:alias + 3] == [str(packages[0]), str(packages[0].parent / 'current')]
+    for name, path in blocked.items():
+        assert not any(path.is_relative_to(mount) for mount in mounts)
+        with pytest.raises(RuntimeError, match='outside the permitted toolchains'):
+            implementation.sandbox_command([name], tree, network=False, source=source)
+
+
+def test_linked_tool_target_must_be_owned_by_operator(linked_tools, implementation, monkeypatch):
+    _, tree, source, (cdx, _, _, _), _ = linked_tools
+    stat_path = Path.stat
+
+    def foreign_target(path, *, follow_symlinks=True):
+        info = stat_path(path, follow_symlinks=follow_symlinks)
+        if path == cdx / 'bin/cdx':
+            return os.stat_result((*info[:4], os.getuid() + 1, *info[5:]))
+        return info
+
+    monkeypatch.setattr(Path, 'stat', foreign_target)
+    which = shutil.which
+    monkeypatch.setattr(shutil, 'which', lambda name, path=None: '/usr/bin/bwrap'
+                        if name == 'bwrap' else which(name, path=path))
+    with pytest.raises(RuntimeError, match='outside the permitted toolchains'):
+        implementation.sandbox_command(['cdx'], tree, network=False, source=source)
+
+
+def test_linked_tools_run_inside_sandbox(linked_tools, implementation):
+    required = os.environ.get('CDX_REQUIRE_SANDBOX_TESTS') == '1'
+
+    def unavailable(reason):
+        if required:
+            pytest.fail(reason)
+        pytest.skip(reason)
+
+    home, tree, source, (_, pipx, _, _), blocked = linked_tools
+    if not shutil.which('bwrap', path=source['PATH']):
+        unavailable('bubblewrap is unavailable')
+    command = '''
+set -eu
+test "$(cdx)" = 1.2.3
+test "$(pipx-example)" = "$1"
+test "$(uv-example)" = uv
+test "$(logics-manager)" = npm
+if touch "$1/must-not-write"; then exit 1; fi
+shift
+for target do
+    test ! -e "$target"
+done
+'''
+    args, env = implementation.sandbox_command(
+        ['sh', '-c', command, 'sh', str(pipx), *map(str, blocked.values()),
+         str(home / '.local/share/pipx/venvs/unrelated')], tree, network=False, source=source)
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+    if result.returncode and result.stderr.startswith('bwrap:') and (
+            'Operation not permitted' in result.stderr or 'No permissions' in result.stderr):
+        unavailable('bubblewrap namespaces unavailable: ' + result.stderr.strip())
+    assert result.returncode == 0, result.stdout + result.stderr

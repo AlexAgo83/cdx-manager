@@ -54,7 +54,8 @@
 
 ## Isolated user toolchains (next patch)
 
-- Mount `~/.local/lib`, pipx (`~/.local/share/pipx`, `~/.local/pipx`) and `~/.cargo/bin` read-only in isolated workspaces, add cargo and the newest nvm Node bin to PATH, and set PYTHONPATH to the user site-packages, so pip, pipx, cargo and nvm tools work with the empty sandbox HOME.
+- Mount `~/.local/lib` and `~/.cargo/bin` read-only in isolated workspaces, add cargo and the newest nvm Node bin to PATH, and set PYTHONPATH to the user site-packages.
+- Keep operator-owned tools linked from `~/.local/bin` usable in local and SSH worker sandboxes. Mount the selected installation read-only, including versioned cdx releases and individual pipx or uv environments, while excluding configuration, credentials and state paths.
 
 ## Read-only isolated inputs (next patch)
 

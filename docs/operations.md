@@ -271,13 +271,17 @@ across isolated attempts; the operator's normal RTK history is not mounted.
 Inspect them with `RTK_DB_PATH="$HOME/.cdx/shared-cache/rtk/history.db" rtk gain`
 on that host. Non-isolated launches keep their normal history selection.
 
-Installed user toolchains stay usable although the box HOME is empty. The
-sandbox mounts `~/.local/lib`, `~/.local/share/pipx`, `~/.local/pipx` and
-`~/.cargo/bin` read-only, beside the existing `~/.nvm`, `~/.local/bin` and
-`~/.local/share/uv` mounts. PATH also gains `~/.cargo/bin` and the newest
+Installed user toolchains stay usable although the box HOME is empty. Local
+launches and SSH workers mount the selected installations behind operator-owned
+links in `~/.local/bin` read-only at their original paths. A standalone cdx
+install mounts its version directory, and pipx and uv tools mount their
+individual environments. The sandbox skips targets outside the operator's home
+and paths that overlap configuration, credentials or state. Existing read-only
+toolchain mounts include `~/.local/lib`, `~/.cargo/bin`, `~/.nvm` and uv's
+managed Python runtimes. PATH also gains `~/.cargo/bin` and the newest
 `~/.nvm/versions/node/*/bin`, after the launch PATH, and PYTHONPATH lists the
 user `~/.local/lib/python*/site-packages` directories so `python3 -m pip` and
-user-installed packages resolve. No configuration or credential directory is added.
+user-installed packages resolve.
 
 Run the real confinement acceptance check on a Linux host with bubblewrap and
 RTK installed (it uses disposable fixtures and synthetic secrets):
