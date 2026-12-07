@@ -55,18 +55,20 @@ def test_failed_refresh_aborts(tmp_path):
 
 
 @pytest.fixture
-def worker(tmp_path, monkeypatch):
+def worker(tmp_path, tmp_path_factory, monkeypatch):
     import uuid
     if not os.sys.platform.startswith("linux"):
         pytest.skip("The fake worker requires Linux memory-backed storage")
     name = 'cdx-test-remote-' + uuid.uuid4().hex
     root = pathlib.Path('/dev/shm') / (name + '-' + str(os.getuid()))
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
+    # Keep the fake toolchain outside the checkout, as on a real SSH worker.
+    home = tmp_path_factory.mktemp('worker-home')
+    monkeypatch.setenv('HOME', str(home))
+    bindir = home / '.local/bin'
+    bindir.mkdir(parents=True)
     ssh = bindir / 'ssh'
     ssh.write_text(r'''#!/usr/bin/env python3
 import json, os, shlex, sys
-from pathlib import Path
 with open(os.environ['FAKE_ARGV'], 'a') as f:
     f.write(json.dumps(sys.argv) + '\n')
 if os.environ.get('FAKE_MODE') == 'unreachable':
@@ -94,12 +96,12 @@ def fixture_loads(value, *extra, **kwargs):
         result = result.replace('cdx-remote-', os.environ['FAKE_PREFIX'] + '-')
         if os.environ.get('FAKE_ISOLATE'):
             import ast
+            import socket
+            # The fake nft never uses these addresses. Keep provider probes offline.
+            socket.getaddrinfo = lambda *args, **kwargs: [(2, 1, 6, '', ('142.250.1.1', 443))]
             first, rest = result.split('\n', 1)
             sandbox = ast.literal_eval(first.partition(' = ')[2])
-            sandbox = sandbox.replace('home / ".nvm",', 'Path(' + repr(str(Path(os.environ['FAKE_ARGV']).parent / 'bin')) + '), home / ".nvm",')
             sandbox = sandbox.replace('path=os.defpath +', 'path=os.environ["PATH"] +')
-            sandbox = sandbox.replace('socket.getaddrinfo("api.anthropic.com", 443, type=socket.SOCK_STREAM)',
-                                      '[(2, 1, 6, "", ("203.0.113.1", 443))]')
             sandbox = sandbox.replace('return env', "env.update({key: value for key, value in source.items() if key.startswith('FAKE_')}); return env")
             if os.environ.get('FAKE_GPU'):
                 sandbox += "\ndef gpu_passthrough():\n    return ['--dev-bind', '/dev/dxg', '/dev/dxg'], {'MESA_D3D12_DEFAULT_ADAPTER_NAME': 'NVIDIA'}\n"

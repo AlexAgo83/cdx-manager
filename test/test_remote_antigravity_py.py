@@ -16,15 +16,15 @@ TOKEN = 'fake-worker-agy-secret'
 
 
 @pytest.fixture
-def agy_worker(worker, tmp_path, monkeypatch):  # noqa: F811
+def agy_worker(worker, monkeypatch):  # noqa: F811
     monkeypatch.setenv('FAKE_ISOLATE', '1')
-    monkeypatch.setenv('HOME', str(tmp_path / 'worker-home'))
-    token = Path.home() / workspace_sandbox.ANTIGRAVITY_TOKEN_PATH
+    home = Path.home()
+    token = home / workspace_sandbox.ANTIGRAVITY_TOKEN_PATH
     token.parent.mkdir(parents=True)
     token.write_text(TOKEN)
     token.chmod(0o600)
     # Fake only mount execution; production sandbox source still builds all rules.
-    binary = tmp_path / 'bin' / 'bwrap'
+    binary = home / '.local/bin/bwrap'
     binary.write_text('''#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
@@ -39,7 +39,7 @@ assert 'fake-worker-agy-secret' not in str(args)
 command = args[args.index('--')+1:]
 os.execv(command[0], command)
 ''')
-    agy = tmp_path / 'bin' / 'agy'
+    agy = home / '.local/bin/agy'
     agy.write_text('''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
@@ -147,7 +147,7 @@ def test_local_run_preserves_profile_home_and_token(agy_worker, tmp_path, monkey
     profile_token = Path(session['authHome']) / workspace_sandbox.ANTIGRAVITY_TOKEN_PATH
     profile_token.parent.mkdir(parents=True, exist_ok=True)
     profile_token.write_text('fake-local-profile-token')
-    agy = tmp_path / 'bin' / 'agy'
+    agy = Path.home() / '.local/bin/agy'
     agy.write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
