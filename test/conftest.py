@@ -59,3 +59,20 @@ def _no_real_codex_app_server():
     """
     with mock.patch("src.launch_trust._trust_codex", return_value=None):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_probe_of_never_checked_sessions():
+    """Fixture sessions start "unknown" and have no credentials, so a real probe marks them logged
+    out. Leave them unprobed unless a test patches the probe itself, as it did before status
+    probed never-checked sessions."""
+    import src.commands.status as status
+    real = status._probe_provider_auth_status
+
+    def guarded(session, *args, **kwargs):
+        if (session.get("auth") or {}).get("status") in ("unknown", None):
+            return None
+        return real(session, *args, **kwargs)
+
+    with mock.patch("src.commands.status._probe_provider_auth_status", side_effect=guarded):
+        yield
