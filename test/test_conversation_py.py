@@ -856,3 +856,15 @@ def test_oversized_codex_tool_output_stays_a_dated_tool_step(tmp_path):
         assert [(e["role"], e["tool_name"], e["tool_summary"], e["at"]) for e in page["entries"]] == [
             ("tool", "exec", "Call recorded", "2026-12-06T12:01:01.000Z"),
             ("tool", "exec", "Result recorded", "2026-12-06T12:01:44.000Z")]
+
+
+def test_background_subagent_flag_written_as_a_string_is_a_background_task():
+    from src.conversation import _claude_task_launch
+
+    def launch(flag):
+        return _claude_task_launch({"type": "tool_use", "id": "toolu_agent", "name": "Agent",
+                                    "input": {"description": "Mockup", "prompt": "Build it", "run_in_background": flag}})
+
+    assert launch("true")[:2] == ("toolu_agent", "subagent")
+    assert launch(True)[:2] == ("toolu_agent", "subagent")
+    assert launch(False) is None and launch("false") is None
