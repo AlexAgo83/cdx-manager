@@ -1079,7 +1079,8 @@ def _refresh_claude_auth_states(service, target_names=None, spawn_sync=None, env
         if session["provider"] == PROVIDER_CLAUDE
         and session.get("enabled", True) is not False
         and (not target_names or session["name"] in target_names)
-        and (session.get("auth") or {}).get("status") in ("authenticated", "logged_out")
+        # A copied or imported session starts "unknown": probe it too, or it never leaves that state.
+        and (session.get("auth") or {}).get("status") in ("authenticated", "logged_out", "unknown", None)
     ]
     if not candidates:
         return {"updated": [], "errors": [], "probed": set()}

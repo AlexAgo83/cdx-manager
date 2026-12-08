@@ -237,3 +237,15 @@ def test_status_freshness_limit_override(tmp_path, monkeypatch, setting, limit, 
     assert "quota_reason" not in rows["local"]
     assert rows["missing"]["quota_fresh"] is False
     assert rows["missing"]["quota_reason"] == "Quota unavailable"
+
+
+@pytest.mark.parametrize("status", ["unknown", None])
+def test_never_checked_claude_session_gets_its_auth_probed(tmp_path, status):
+    from src.commands.status import _refresh_claude_auth_states
+    service = create_session_service({"base_dir": str(tmp_path)})
+    service["create_session"]("work", "claude")
+    service["update_auth_state"]("work", lambda auth: {**auth, "status": status})
+    with mock.patch("src.commands.status._probe_provider_auth_status", return_value="authenticated") as probe:
+        result = _refresh_claude_auth_states(service)
+    assert probe.call_count == 1 and result["updated"] == ["work"]
+    assert service["get_session"]("work")["auth"]["status"] == "authenticated"
