@@ -403,7 +403,8 @@ def _claude_task_launch(block):
     name, identifier, inputs = block.get("name"), block.get("id"), block.get("input")
     if (block.get("type") == "tool_use" and isinstance(name, str) and name in _CLAUDE_TASK_KINDS
             and isinstance(identifier, str) and identifier and isinstance(inputs, dict)
-            and (name in ("Monitor", "Workflow") or inputs.get("run_in_background") is True)):
+            # Claude Code writes the Agent tool's flag as the string "true".
+            and (name in ("Monitor", "Workflow") or inputs.get("run_in_background") in (True, "true"))):
         return identifier, _CLAUDE_TASK_KINDS[name], inputs
     return None
 
