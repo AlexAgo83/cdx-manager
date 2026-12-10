@@ -1,5 +1,10 @@
 # Unreleased
 
+## Conversation tail and backward paging
+
+- Skip metadata-free records in reverse block scans and resolve Claude task details only for records on the requested page. Preserve entries, cursors, and the existing bounded metadata window.
+- On the mission worker, the median of seven warm CLI calls against the same 5.23 MB synthetic Claude transcript fell from 0.166 s to 0.050 s for `--tail 1 --json` and from 0.381 s to 0.160 s for `--tail 30 --json`.
+
 ## Conversation terminal events
 
 - Add recorded turn durations for Claude and Codex to `cdx conversation --json`. Show Claude's running task counts at turn end, away recaps, and background task launches and terminal notices.

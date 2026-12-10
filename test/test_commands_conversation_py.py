@@ -245,10 +245,12 @@ def test_cli_tail_before_and_follow(tmp_path):
         assert handle_conversation(["work", "--json", *args], ctx) == 0
         return json.loads(output.getvalue())
 
+    full = invoke()
     tail = invoke("--tail", "2")
-    assert len(tail["entries"]) == 2
+    assert tail["entries"] == full["entries"][-2:]
+    assert tail["next_cursor"] == full["next_cursor"]
     previous = invoke("--before", tail["before_cursor"], "--limit", "3")
-    assert len(previous["entries"]) == 3
+    assert previous["entries"] == full["entries"][:-2]
     assert previous["before_cursor"] is None
     assert invoke("--cursor", tail["next_cursor"])["entries"] == []
 

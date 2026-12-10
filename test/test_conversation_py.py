@@ -457,10 +457,51 @@ def test_tail_matches_forward_normalization_and_before_blocks(transcript):
     assert read(transcript, tail=1000)["before_cursor"] is None
 
 
+@pytest.mark.parametrize("fixture_name", [
+    "claude-background-tasks", "claude-terminal-events", "codex-background-tasks", "codex-turn-error",
+])
+def test_reverse_pages_match_full_read_across_block_boundaries(tmp_path, monkeypatch, fixture_name):
+    provider = fixture_name.split("-", 1)[0]
+    directory = "sessions" if provider == "codex" else ".claude/projects/example"
+    filename = f"rollout-2026-12-10-{CONVERSATION}.jsonl" if provider == "codex" else f"{CONVERSATION}.jsonl"
+    path = tmp_path / directory / filename
+    path.parent.mkdir(parents=True)
+    partial = json.dumps(_message_record(provider, "assistant", "Still writing café"), ensure_ascii=False).encode()
+    path.write_bytes((FIXTURES / f"{fixture_name}.jsonl").read_bytes() + b"\n" + partial[:-2])
+    transcript = (provider, tmp_path, path)
+
+    def pages():
+        page = read(transcript, tail=2)
+        yield page
+        while page["before_cursor"]:
+            page = read(transcript, before=page["before_cursor"], limit=1)
+            assert page["status"] == "ok"
+            yield page
+
+    full = read(transcript)
+    expected_pages = list(pages())
+    # Split records, UTF-8 bytes and marker strings across reads. Compare
+    # complete page objects, including both cursors and session metadata.
+    for block_size in (17, 127):
+        monkeypatch.setattr("src.conversation.REVERSE_BLOCK_BYTES", block_size)
+        actual_pages = list(pages())
+        assert actual_pages == expected_pages
+        assert [entry for page in reversed(actual_pages) for entry in page["entries"]] == full["entries"]
+        for page in actual_pages:
+            assert page["background_tasks"] == full["background_tasks"]
+            for field in ("current_todo", "permission_mode", "pr_links"):
+                assert page.get(field) == full.get(field)
+
+
 def test_tail_large_transcript_measures_bounded_reads(transcript, record_property):
     provider, _, path = transcript
-    path.write_text("".join(json.dumps(_message_record(provider, "assistant", f"Message {i} café")) + "\n"
-                            for i in range(6000)))
+    record = (json.dumps(_message_record(provider, "assistant", "History " * 120)) + "\n").encode()
+    with path.open("wb") as handle:
+        for _ in range(3 * MAX_BACKGROUND_TASK_BYTES // len(record)):
+            handle.write(record)
+        if provider == "claude":
+            handle.write(b'{"type":"system","subtype":"turn_duration","durationMs":500}\n')
+        handle.write((json.dumps(_message_record(provider, "assistant", "Latest café")) + "\n").encode())
     real_open = open
     measured = {"bytes": 0, "max_read": 0}
 
@@ -477,6 +518,7 @@ def test_tail_large_transcript_measures_bounded_reads(transcript, record_propert
 
         def read(self, size=-1):
             assert 0 <= size <= MAX_LINE_BYTES + 1
+            assert self.handle.tell() >= max(0, path.stat().st_size - MAX_BACKGROUND_TASK_BYTES)
             data = self.handle.read(size)
             measured["bytes"] += len(data)
             measured["max_read"] = max(measured["max_read"], size)
@@ -485,13 +527,21 @@ def test_tail_large_transcript_measures_bounded_reads(transcript, record_propert
         def readline(self, size=-1):
             raise AssertionError("Initial tail must use reverse block reads")
 
-    with patch("src.conversation.open", return_value=MeasuredReader()), patch("src.conversation._background_tasks", return_value=[]):
-        page = read(transcript, tail=25)
+    with patch("src.conversation.open", return_value=MeasuredReader()):
+        page = read(transcript, tail=1)
     record_property("tail_bytes_read", measured["bytes"])
     record_property("transcript_bytes", path.stat().st_size)
-    assert measured["bytes"] < path.stat().st_size // 4
+    assert measured["bytes"] <= MAX_BACKGROUND_TASK_BYTES + 3 * 64 * 1024
     assert measured["max_read"] <= 64 * 1024
-    assert [e["text"] for e in page["entries"]] == [f"Message {i} café" for i in range(5975, 6000)]
+    assert page["background_tasks"] == []
+    assert [e["text"] for e in page["entries"]] == ["Latest café"]
+
+
+def test_backward_pages_cover_large_transcript(transcript):
+    provider, _, path = transcript
+    path.write_text("".join(json.dumps(_message_record(provider, "assistant", f"Message {i} café")) + "\n"
+                            for i in range(6000)))
+    page = read(transcript, tail=25)
     entries = page["entries"]
     for _ in range(61):
         if page["before_cursor"] is None:

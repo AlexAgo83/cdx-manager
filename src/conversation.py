@@ -346,6 +346,7 @@ def _oversized_entry(provider, prefix, names=None):
 
 
 REVERSE_BLOCK_BYTES = 64 * 1024
+TAIL_NAME_LOOKBACK_BYTES = 64 * 1024
 
 
 def _encode_cursor(handle, identity, offset, index, names):
@@ -357,7 +358,7 @@ def _encode_cursor(handle, identity, offset, index, names):
     return base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
 
 
-def _reverse_records(handle, end, floor=0):
+def _reverse_records(handle, end, floor=0, markers=()):
     """Yield line positions and bounded prefixes, including an incomplete tail."""
     position, line_end, length, prefix = end, end, 0, b""
     while position > floor:
@@ -365,6 +366,10 @@ def _reverse_records(handle, end, floor=0):
         handle.seek(start)
         block = handle.read(position - start)
         right = len(block)
+        # A marker-free block can only contribute matches through a record
+        # spanning its edges. Keep those fragments and skip the interior.
+        skip_interior = markers and not any(marker in block for marker in markers)
+        first_newline = block.find(b"\n") if skip_interior else -1
         while right:
             newline = block.rfind(b"\n", 0, right)
             left = newline + 1
@@ -375,6 +380,10 @@ def _reverse_records(handle, end, floor=0):
                 break
             if length:
                 yield start + left, line_end, prefix, length
+            if skip_interior:
+                newline = first_newline
+                left = newline + 1
+                skip_interior = False
             line_end = start + left
             length, prefix, right = 1, b"\n", newline
         position = start
@@ -497,7 +506,8 @@ def _background_task_state(handle, end, provider, session_state=None):
     records = []
     links = {}
     track_tasks = True
-    for _, _, prefix, length in _reverse_records(handle, end, max(0, end - MAX_BACKGROUND_TASK_BYTES)):
+    scan_markers = markers if session_state is None else markers + _CLAUDE_SESSION_MARKERS
+    for _, _, prefix, length in _reverse_records(handle, end, max(0, end - MAX_BACKGROUND_TASK_BYTES), scan_markers):
         task_record = track_tasks and any(marker in prefix for marker in markers)
         session_record = session_state is not None and any(marker in prefix for marker in _CLAUDE_SESSION_MARKERS)
         if not task_record and not session_record:
@@ -624,12 +634,12 @@ def _task_event(state, kind, description, identifier, stamp):
             "tool_use_id": _redact(identifier) if identifier else None}
 
 
-def _claude_terminal_entries(handle, start, record, stamp):
+def _claude_terminal_entries(handle, start, record, stamp, resolve_tasks):
     kind = record.get("type")
     if kind == "system":
         subtype = record.get("subtype")
         if subtype == "turn_duration" and (entry := _turn_end(record.get("durationMs"), stamp)):
-            tasks, _ = _claude_tasks_before(handle, start)
+            tasks, _ = _claude_tasks_before(handle, start) if resolve_tasks else ({}, {})
             if running := Counter(task["kind"] for task in tasks.values() if task["state"] == "running"):
                 entry["running_tasks"] = dict(running)
             return [entry]
@@ -648,7 +658,7 @@ def _claude_terminal_entries(handle, start, record, stamp):
                 entries.append(entry)
     notices = [notice for notice in _claude_task_notices(record) if notice.get("status") in _CLAUDE_TASK_STATES]
     if notices:
-        tasks, aliases = _claude_tasks_before(handle, start)
+        tasks, aliases = _claude_tasks_before(handle, start) if resolve_tasks else ({}, {})
         for notice in notices:
             identifier = notice.get("tool-use-id") or aliases.get(notice.get("task-id"))
             task = tasks.get(identifier, {})
@@ -684,7 +694,7 @@ def _repeats_codex_error(handle, start, payload):
     turn = payload.get("turn_id")
     position = handle.tell()
     try:
-        for _, _, prefix, length in _reverse_records(handle, start, max(0, start - MAX_PAGE_BYTES)):
+        for _, _, prefix, length in _reverse_records(handle, start, max(0, start - MAX_PAGE_BYTES), (b'"event_msg"',)):
             if length > MAX_LINE_BYTES or b'"event_msg"' not in prefix:
                 continue
             try:
@@ -710,7 +720,7 @@ def _repeats_codex_error(handle, start, payload):
         handle.seek(position)
 
 
-def _record_entries(handle, start, provider, prefix, length, names):
+def _record_entries(handle, start, provider, prefix, length, names, *, resolve_tasks=True):
     if length > MAX_LINE_BYTES:
         entry = _oversized_entry(provider, prefix, names)
         return [entry] if entry is not None else []
@@ -728,7 +738,7 @@ def _record_entries(handle, start, provider, prefix, length, names):
             entries.append(entry)
     elif provider == "claude":
         # Append to the line's existing entries so old block indexes stay valid.
-        entries.extend(_claude_terminal_entries(handle, start, record, _record_stamp(record)))
+        entries.extend(_claude_terminal_entries(handle, start, record, _record_stamp(record), resolve_tasks))
     return entries
 
 
@@ -789,7 +799,9 @@ def _read_tail(handle, stat, identity, provider, page, count, before):
                 forward_end = (start, 0)
                 continue
         local_names = _NameLookups()
-        entries = _record_entries(handle, start, provider, prefix, length, local_names)
+        # The selection pass needs block counts and tool names. Resolve
+        # terminal event details only when emitting the selected records.
+        entries = _record_entries(handle, start, provider, prefix, length, local_names, resolve_tasks=False)
         if start == end and stop_index and stop_index >= len(entries):
             return {**page, "status": "reset_required", "reason": "invalid_or_stale_cursor"}
         if remaining:
@@ -810,7 +822,7 @@ def _read_tail(handle, stat, identity, provider, page, count, before):
             for key, name in local_names.items():
                 names.setdefault(key, name)
             missing_names.difference_update(local_names)
-            budget = MAX_PAGE_BYTES if missing_names else REVERSE_BLOCK_BYTES
+            budget = MAX_PAGE_BYTES if missing_names else TAIL_NAME_LOOKBACK_BYTES
             if len(names) >= 100 or lookback_start - start >= budget:
                 break
     if remaining:
