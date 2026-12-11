@@ -217,6 +217,7 @@ def _refresh_claude_cli_credentials(auth_home, runner=None, env=None):
         runner(
             command,
             env=run_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS,

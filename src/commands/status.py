@@ -45,7 +45,7 @@ from ..cli_render import _dim, _info, _pad_table, _style, _warn
 from ..commands.launch import handle_launch
 from ..commands.vision import read_vision_state
 from ..config import PROVIDER_CLAUDE
-from ..errors import CdxError
+from ..errors import CdxError, LocalServeFallback
 from ..provider_runtime import (
     AUTH_PROBE_AUTHENTICATED,
     AUTH_PROBE_DEGRADED,
@@ -691,6 +691,8 @@ def handle_history(rest, ctx):
         }, usage)
         if parsed["apply"] and parsed["dry_run"]:
             raise CdxError(usage)
+        if parsed["apply"] and ctx.get("options", {}).get("local_serve"):
+            raise LocalServeFallback
         result = ctx["service"]["backfill_history_projects"](mapping_path=parsed["mapping"], dry_run=not parsed["apply"])
         if parsed["json"]:
             payload = (_json_failure("history", "project_attribution_conflict", "Conflicting project evidence; no changes applied.", **result)
@@ -710,6 +712,8 @@ def handle_history(rest, ctx):
         }, usage)
         if parsed["apply"] and parsed["dry_run"]:
             raise CdxError(usage)
+        if parsed["apply"] and ctx.get("options", {}).get("local_serve"):
+            raise LocalServeFallback
         result = ctx["service"]["backfill_history_models"](dry_run=not parsed["apply"])
         if parsed["json"]:
             _write_json(ctx, _json_success("history", "Backfilled history models", **result))

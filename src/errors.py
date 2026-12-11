@@ -23,3 +23,7 @@ class CdxArgumentError(CdxError):
         self.code = code
         self.arguments = tuple(arguments)
         self.allowed = tuple(allowed) if allowed is not None else None
+
+
+class LocalServeFallback(Exception):
+    """A polling request needs the ordinary CLI execution path."""

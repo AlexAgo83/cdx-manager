@@ -23,6 +23,8 @@ import json
 import os
 import time
 
+from .fs_utils import atomic_write
+
 HINT_STATE_VERSION = 1
 # Long enough that a burst of commands shows nothing, short enough that a hint
 # still reaches someone who uses CDX a few times a day.
@@ -50,9 +52,7 @@ def _read_state(base_dir):
 
 def _write_state(base_dir, state):
     try:
-        os.makedirs(base_dir, exist_ok=True)
-        with open(_state_path(base_dir), "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=2)
+        atomic_write(_state_path(base_dir), json.dumps(state, indent=2))
     except OSError:
         # Unwritable state means hints repeat rather than disappear. That is the
         # right way to fail: a lost preference is better than a lost command.

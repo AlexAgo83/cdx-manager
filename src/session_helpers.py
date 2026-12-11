@@ -25,6 +25,7 @@ MAX_SESSION_NAME_LENGTH = 64
 RESERVED_SESSION_NAMES = {
     "add",
     "agents",
+    "call",
     "can-resume",
     "clean",
     "context",
@@ -42,6 +43,7 @@ RESERVED_SESSION_NAMES = {
     "import",
     "last",
     "label",
+    "list",
     "login",
     "logout",
     "memory",
@@ -61,6 +63,7 @@ RESERVED_SESSION_NAMES = {
     "rmv",
     "run",
     "select",
+    "serve",
     "config",
     "set",
     "stats",

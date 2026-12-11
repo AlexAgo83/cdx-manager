@@ -79,6 +79,7 @@ from .commands.rescue import handle_rescue
 from .commands.vision import VISION_USAGE, handle_vision, read_vision_state
 from .config import PROVIDER_OLLAMA
 from .errors import CdxError
+from .fs_utils import atomic_write
 from .mcp_server import handle_mcp
 from .remote_control import SEND_USAGE, handle_send
 from .restart import RESTART_USAGE, handle_restart
@@ -250,7 +251,10 @@ def _print_help(use_color=False):
         _style("Usage:", "1", use_color),
         f"  {_style('cdx', '36', use_color)}",
         f"  {_style('cdx --json', '36', use_color)}",
+        f"  {_style('cdx list [--json]', '36', use_color)}",
         f"  {_style('cdx ls [--json]', '36', use_color)}",
+        f"  {_style('cdx serve [--status]', '36', use_color)}",
+        f"  {_style('cdx call [<command> [<args>...]]', '36', use_color)}",
         f"  {_style('cdx status [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
         f"  {_style('cdx status --small|-s [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
         f"  {_style('cdx status <name> [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
@@ -338,6 +342,10 @@ def _print_version():
 
 def wants_json(argv):
     return "--json" in argv
+
+
+def _format_cli_error(argv, error, env=None, stderr=None):
+    return format_json_error(error) if wants_json(argv) else format_error(error, env=env, stderr=stderr)
 
 
 def format_json_error(error):
@@ -438,12 +446,7 @@ def _read_json_file(path):
 
 
 def _write_json_file(path, payload):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp_path, path)
+    atomic_write(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def _parse_iso_datetime(value):
@@ -574,7 +577,9 @@ def main(argv, options=None):
     env = options.get("env", os.environ)
     stdout = options.get("stdout", sys.stdout)
     stderr = options.get("stderr", sys.stderr)
-    stdin_is_tty = options.get("stdin", {}).get("isTTY", hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    stdin_is_tty = options.get("stdin", {}).get("isTTY")
+    if stdin_is_tty is None:
+        stdin_is_tty = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
     use_color = _should_use_color(env, stdout)
     spawn = options.get("spawn")
     spawn_sync = options.get("spawn_sync")
@@ -601,13 +606,33 @@ def main(argv, options=None):
         out(f"{_print_version()}\n")
         return 0
 
+    if argv[:1] == ["serve"]:
+        from .local_server import handle_serve
+
+        return handle_serve(argv[1:], options)
+
+    if argv[:1] == ["call"]:
+        from .local_client import request
+
+        rest = argv[1:]
+        # A terminal or a caller-injected environment needs the original CLI context.
+        if not {"env", "cwd", "service", "prompt_stdin", "spawn", "spawn_sync"} & options.keys() and not (
+            stdin_is_tty or getattr(stdout, "isatty", lambda: False)() or getattr(stderr, "isatty", lambda: False)()
+        ):
+            result = request(rest, match_context=True)
+            if result is not None:
+                out(result["stdout"])
+                err(result["stderr"])
+                return result["returncode"]
+        return main(rest, options)
+
     # Built after --help/--version: those must answer even where the home
     # directory cannot be resolved (a service or task with a minimal environment).
     service = options.get("service") or create_session_service({"env": env})
 
-    if argv[:1] == ["ls"]:
+    if argv[:1] in (["ls"], ["list"]):
         if argv[1:] not in ([], ["--json"]):
-            raise CdxError("Usage: cdx ls [--json]")
+            raise CdxError(f"Usage: cdx {argv[0]} [--json]")
         argv = argv[1:]
 
     if argv == ["--json"]:
@@ -739,10 +764,7 @@ def cli_entry():
     try:
         raise SystemExit(main(sys.argv[1:]))
     except CdxError as error:
-        if wants_json(sys.argv[1:]):
-            sys.stderr.write(f"{format_json_error(error)}\n")
-        else:
-            sys.stderr.write(f"{format_error(error)}\n")
+        sys.stderr.write(f"{_format_cli_error(sys.argv[1:], error)}\n")
         raise SystemExit(error.exit_code) from None
 
 

@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from .claude_channel import sanitize_sender
-from .errors import CdxError
+from .errors import CdxError, LocalServeFallback
 from .session_helpers import _process_is_running
 
 SEND_USAGE = ("Usage: cdx send <name> [--pid PID] "
@@ -395,6 +395,8 @@ def handle_send(rest, ctx):
         except (IndexError, ValueError):
             raise CdxError(SEND_USAGE) from None
         tail = tail[2:]
+    if ctx.get("options", {}).get("local_serve") and tail != ["--status"]:
+        raise LocalServeFallback
     base_dir = ctx["service"]["base_dir"]
     stored = []
 
