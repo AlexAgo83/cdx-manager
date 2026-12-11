@@ -109,8 +109,11 @@ def ssh_command(target, mode, remote_prefix=None):
     command = (prefix + ' ' if prefix else '') + 'python3 -u -c "import sys,json;exec(json.loads(sys.stdin.buffer.readline()))" ' + mode
     if len(command) > 8000:
         raise CdxError('Remote command prefix exceeds the Windows command-line limit.')
+    # A probe must fail fast; a run lasts up to an hour and the worker stops its agent on EOF, so a
+    # busy or briefly unreachable host must not end it: 10 s without an answer killed runs (2026-12-11).
+    alive = ('5', '1') if mode == 'probe' else ('15', '8')
     return ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1',
-            '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=1', target, command]
+            '-o', 'ServerAliveInterval=' + alive[0], '-o', 'ServerAliveCountMax=' + alive[1], target, command]
 
 
 def preflight(target, env=None, *, remote_prefix=None, isolate_workspace=False, cwd=None, network=False, writable=True, provider="codex", model=None, ro_inputs=None, gpu=False):

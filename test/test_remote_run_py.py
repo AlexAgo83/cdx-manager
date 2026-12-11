@@ -686,6 +686,14 @@ def test_empty_remote_never_runs_locally(target):
         _parse_run_args(['work', '--remote', target, '--cwd', '/work', '--prompt', 'Work', '--json'])
 
 
+def test_a_run_survives_a_two_minute_silence_but_a_probe_fails_fast():
+    def alive(mode):
+        argv = ssh_command('worker', mode)
+        return [argv[i + 1] for i, arg in enumerate(argv) if arg == '-o' and argv[i + 1].startswith('ServerAlive')]
+    assert alive('probe') == ['ServerAliveInterval=5', 'ServerAliveCountMax=1']
+    assert alive('run') == ['ServerAliveInterval=15', 'ServerAliveCountMax=8']
+
+
 @pytest.mark.parametrize('prefix', ['', 'wsl.exe & echo unsafe', 'wsl.exe "Ubuntu"'])
 def test_invalid_prefix_rejected(prefix):
     with pytest.raises(CdxError):
