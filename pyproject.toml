@@ -41,7 +41,7 @@ Issues = "https://github.com/AlexAgo83/cdx-manager/issues"
 Changelog = "https://github.com/AlexAgo83/cdx-manager/tree/main/changelogs"
 
 [project.scripts]
-cdx = "cdx_manager.cli:cli_entry"
+cdx = "cdx_manager.entrypoint:cli_entry"
 
 [tool.setuptools]
 # Every package under src/, not just the root. Subpackages have to be named

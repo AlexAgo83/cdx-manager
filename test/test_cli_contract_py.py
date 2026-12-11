@@ -361,7 +361,7 @@ class CliContractTests(CliTestBase):
         with open("bin/cdx", encoding="utf-8") as handle:
             text = handle.read()
 
-        self.assertIn("from src.cli import cli_entry", text)
+        self.assertIn("from src.entrypoint import cli_entry", text)
         self.assertIn("cli_entry()", text)
         self.assertNotIn("format_json_error", text)
         self.assertNotIn("except CdxError", text)

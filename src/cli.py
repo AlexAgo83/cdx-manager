@@ -250,7 +250,9 @@ def _print_help(use_color=False):
         _style("Usage:", "1", use_color),
         f"  {_style('cdx', '36', use_color)}",
         f"  {_style('cdx --json', '36', use_color)}",
-        f"  {_style('cdx ls [--json]', '36', use_color)}",
+        f"  {_style('cdx ls|list [--json]', '36', use_color)}",
+        f"  {_style('cdx serve [--status]', '36', use_color)}",
+        f"  {_style('cdx call <command> [args...]', '36', use_color)}",
         f"  {_style('cdx status [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
         f"  {_style('cdx status --small|-s [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
         f"  {_style('cdx status <name> [--json] [--refresh|--cached|--fresh] [--timeout SECONDS]', '36', use_color)}",
@@ -574,7 +576,8 @@ def main(argv, options=None):
     env = options.get("env", os.environ)
     stdout = options.get("stdout", sys.stdout)
     stderr = options.get("stderr", sys.stderr)
-    stdin_is_tty = options.get("stdin", {}).get("isTTY", hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    stdin = options.get("stdin")
+    stdin_is_tty = stdin.get("isTTY", False) if stdin is not None else getattr(sys.stdin, "isatty", lambda: False)()
     use_color = _should_use_color(env, stdout)
     spawn = options.get("spawn")
     spawn_sync = options.get("spawn_sync")
@@ -601,13 +604,29 @@ def main(argv, options=None):
         out(f"{_print_version()}\n")
         return 0
 
+    if argv[:1] in (["serve"], ["call"]):
+        from . import local_server
+
+        if argv[0] == "serve":
+            return local_server.handle_serve(argv[1:], env, stdout)
+        if not argv[1:]:
+            raise CdxError("Usage: cdx call <command> [args...]")
+        # A terminal invocation keeps the CLI's own color and input behavior.
+        if not (stdin_is_tty or any(getattr(stream, "isatty", lambda: False)() for stream in (stdout, stderr))):
+            response = local_server.try_call(argv[1:], env, options.get("cwd") or os.getcwd())
+            if response is not None:
+                out(response["stdout"])
+                err(response["stderr"])
+                return response["returncode"]
+        return main(argv[1:], options)
+
     # Built after --help/--version: those must answer even where the home
     # directory cannot be resolved (a service or task with a minimal environment).
     service = options.get("service") or create_session_service({"env": env})
 
-    if argv[:1] == ["ls"]:
+    if argv[:1] in (["ls"], ["list"]):
         if argv[1:] not in ([], ["--json"]):
-            raise CdxError("Usage: cdx ls [--json]")
+            raise CdxError(f"Usage: cdx {argv[0]} [--json]")
         argv = argv[1:]
 
     if argv == ["--json"]:
@@ -733,17 +752,20 @@ def _configure_windows_encoding():
             pass
 
 
-def cli_entry():
+def _run_cli(argv, options):
+    try:
+        return main(argv, options)
+    except CdxError as error:
+        stderr = options.get("stderr", sys.stderr)
+        message = format_json_error(error) if wants_json(argv) else format_error(error, env=options.get("env"), stderr=stderr)
+        stderr.write(f"{message}\n")
+        return error.exit_code
+
+
+def cli_entry(argv=None):
     _enable_windows_ansi()
     _configure_windows_encoding()
-    try:
-        raise SystemExit(main(sys.argv[1:]))
-    except CdxError as error:
-        if wants_json(sys.argv[1:]):
-            sys.stderr.write(f"{format_json_error(error)}\n")
-        else:
-            sys.stderr.write(f"{format_error(error)}\n")
-        raise SystemExit(error.exit_code) from None
+    raise SystemExit(_run_cli(sys.argv[1:] if argv is None else argv, {}))
 
 
 if __name__ == "__main__":

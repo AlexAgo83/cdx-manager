@@ -6,6 +6,8 @@
 |---|---|
 | `cdx` | List all sessions with last-updated timestamps |
 | `cdx --json` | List all sessions as a machine-readable JSON payload |
+| `cdx list [--json]` | List sessions explicitly, equivalent to `cdx ls` |
+| `cdx serve [--status]` / `cdx call <command> [args...]` | Serve or poll the [local CLI socket](#local-polling-socket) |
 | `cdx <name>` | Launch a session (checks auth first) |
 | `cdx <name> [--on-busy fail\|ask\|allow] [--json]` | Launch a session; `--json` returns a structured success payload after the interactive run ends |
 | `cdx <name> --on-busy allow` | Launch a second session on a busy profile without prompting, including without a terminal or with `--json`; the existing shared-login warning goes to stderr so JSON stdout stays parseable. Also accepts `--on-busy=allow`. Works with `--task`, `--dir`, `--prompt`, `--prompt-file` and both resume forms (`cdx resume <name>` and `cdx <name> --resume`). |
@@ -1065,6 +1067,45 @@ place if evidence is missing, if the handoff is interrupted, or if the note
 does not arrive within 20 minutes. Launches with custom Claude `--settings`
 or conversation-selection flags keep their existing settings. One launch per
 profile can perform an automatic handoff at a time.
+
+## Local polling socket
+
+Run `cdx serve` in the foreground on a POSIX host. It listens at
+`${CDX_HOME:-$HOME/.cdx}/state/cdx.sock` with directory mode `0700` and socket
+mode `0600`. One server owns each socket. Startup replaces a stale socket, and
+the server removes its socket on SIGINT, SIGTERM, or a detected installation
+change. Restart it after an update to serve the new version. Run
+`cdx serve --status` to check availability. It exits with 0 when responding
+and 1 when unavailable.
+
+On each connection, send one UTF-8 JSON line and read one UTF-8 JSON line.
+For example:
+
+```json
+{"argv":["status","--cached","--json"],"timeout":5}
+```
+
+The reply contains integer `returncode` and string `stdout` and `stderr`
+fields. The request accepts an optional `stdin` string (empty by default) and
+a deadline in seconds via `timeout` (30 by default, greater than 0 and at most
+3600). Requests may be up to 1 MiB. A timed-out request exits with 124. Work
+already running can finish in the background, including any refresh the CLI
+would normally perform.
+
+The socket serves `status`, `agents`, `configs`, `conversation`, `history`,
+`send <name> [--pid PID] --status`, `runs`, `run-status`, `run-tail`, and
+all list forms (`cdx`, `cdx --json`, `cdx ls`, and `cdx list`). History
+backfill operations and other commands return 126 with
+`cdx: not served, run the CLI` on stderr. Pollers can use `status --cached`
+to skip provider probes. Ordinary CLI refresh, update notices, and run
+reconciliation also apply over the socket.
+
+For scripts, replace a call such as `cdx agents --json` with
+`cdx call agents --json`. It forwards the output streams and exit code, and
+runs the CLI in the same process when the socket is unavailable or the command
+requires the CLI. The server uses its startup environment and working directory.
+`cdx call` also runs locally for terminal invocations or when its environment
+or working directory differs from the server's.
 
 ## MCP server
 
