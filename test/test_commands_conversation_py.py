@@ -144,7 +144,7 @@ def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
     path.write_bytes(fixture.read_bytes())
     session = {"name": "work", "provider": provider, "authHome": str(tmp_path), "conversation": {"id": conversation_id}}
     output = io.StringIO()
-    ctx = {"service": {"get_session": lambda name: session}, "out": output.write}
+    ctx = {"service": {"get_session": lambda name: session, "base_dir": tmp_path / "cdx"}, "out": output.write}
 
     def invoke(*args):
         output.seek(0)
@@ -153,6 +153,7 @@ def test_cli_background_tasks_are_a_snapshot(tmp_path, provider):
         return json.loads(output.getvalue())
 
     tasks = invoke("--limit", "1")["background_tasks"]
+    assert len(list((tmp_path / "cdx" / "state" / "conversation-cache").iterdir())) == 1
     page = invoke("--tail", "1")
     assert page["background_tasks"] == tasks
     assert invoke("--cursor", page["next_cursor"])["background_tasks"] == tasks
