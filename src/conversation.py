@@ -6,15 +6,19 @@ import json
 import os
 import re
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 from .config import PROVIDERS
 from .errors import CdxError
+from .fs_utils import atomic_write
 from .interactive_usage import conversation_transcript, resolve_transcript
 
 MAX_LINE_BYTES = 1024 * 1024
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_BACKGROUND_TASK_BYTES = 8 * 1024 * 1024
+MAX_BACKGROUND_CACHE_BYTES = 256 * 1024
 MAX_CURSOR_NAMES_BYTES = 2048
 REDACTED = "[REDACTED]"
 
@@ -358,7 +362,7 @@ def _encode_cursor(handle, identity, offset, index, names):
     return base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
 
 
-def _reverse_records(handle, end, floor=0, markers=()):
+def _reverse_records(handle, end, floor=0, markers=(), *, at_line_start=False):
     """Yield line positions and bounded prefixes, including an incomplete tail."""
     position, line_end, length, prefix = end, end, 0, b""
     while position > floor:
@@ -387,8 +391,8 @@ def _reverse_records(handle, end, floor=0, markers=()):
             line_end = start + left
             length, prefix, right = 1, b"\n", newline
         position = start
-    if length and floor == 0:
-        yield 0, line_end, prefix, length
+    if length and (floor == 0 or at_line_start):
+        yield floor, line_end, prefix, length
 
 
 _CLAUDE_TASK_KINDS = {"Bash": "shell", "Monitor": "monitor", "Agent": "subagent", "Task": "subagent", "Workflow": "workflow"}
@@ -496,20 +500,44 @@ def _claude_background_tasks(record, tasks, aliases, stamp):
 _CLAUDE_SESSION_MARKERS = (b'"TodoWrite"', b'"task_status"', b'"permission-mode"', b'"pr-link"')
 
 
-def _background_task_state(handle, end, provider, session_state=None):
+@dataclass
+class _BackgroundState:
+    tasks: dict = field(default_factory=dict)
+    aliases: dict = field(default_factory=dict)
+    session: dict = field(default_factory=dict)
+    links: dict = field(default_factory=dict)
+    oldest: int | None = None
+
+    def include(self, start):
+        self.oldest = start if self.oldest is None else min(self.oldest, start)
+
+    def update_page(self, page):
+        page.update((key, value) for key, value in self.session.items() if value is not None)
+        if self.links:
+            page["pr_links"] = list(self.links.values())
+
+
+def _scan_background_state(handle, end, provider, include_session, *, offset=0, previous=None):
+    state = _BackgroundState()
     if provider == "claude":
         markers = (b'"compact_boundary"', b'"tool_use"', b'"backgroundTaskId"', b'"taskId"', b'"agentId"', b'<task-notification>')
     elif provider == "codex":
         markers = (b'"compacted"', b'"context_compacted"', b'"exec_command_begin"', b'"exec_command_end"')
     else:
-        return {}, {}
+        return state, False
     records = []
-    links = {}
     track_tasks = True
-    scan_markers = markers if session_state is None else markers + _CLAUDE_SESSION_MARKERS
-    for _, _, prefix, length in _reverse_records(handle, end, max(0, end - MAX_BACKGROUND_TASK_BYTES), scan_markers):
+    scan_markers = markers + _CLAUDE_SESSION_MARKERS if include_session else markers
+    floor = offset if previous is not None else max(0, end - MAX_BACKGROUND_TASK_BYTES)
+    complete = floor == end
+    for start, record_end, prefix, length in _reverse_records(handle, end, floor, scan_markers, at_line_start=previous is not None):
+        if record_end == end:
+            complete = prefix.endswith(b"\n")
+            if length > len(prefix) and not complete:
+                handle.seek(end - 1)
+                complete = handle.read(1) == b"\n"
         task_record = track_tasks and any(marker in prefix for marker in markers)
-        session_record = session_state is not None and any(marker in prefix for marker in _CLAUDE_SESSION_MARKERS)
+        session_record = include_session and any(marker in prefix for marker in _CLAUDE_SESSION_MARKERS)
         if not task_record and not session_record:
             continue
         if length > MAX_LINE_BYTES:
@@ -517,7 +545,9 @@ def _background_task_state(handle, end, provider, session_state=None):
             if (_prefix_string(head, "type") == "compacted" and provider == "codex"
                     or provider == "claude" and _prefix_string(head, "type") == "system"
                     and _prefix_string(head, "subtype") == "compact_boundary"):
-                if session_state is None:
+                if previous is not None:
+                    return None, False
+                if not include_session:
                     break
                 track_tasks = False
             continue
@@ -530,32 +560,42 @@ def _background_task_state(handle, end, provider, session_state=None):
         if not isinstance(record, dict):
             continue
         kind = record.get("type")
-        if session_record:
-            _claude_session_record(record, session_state, links)
+        if session_record and _claude_session_record(record, state.session, state.links):
+            state.include(start)
         if not task_record:
             continue
         if provider == "claude":
             if kind == "system" and record.get("subtype") == "compact_boundary":
-                if session_state is None:
+                if previous is not None:
+                    return None, False
+                if not include_session:
                     break
                 track_tasks = False
             if kind in ("assistant", "user", "attachment"):
-                records.append(record)
+                records.append((start, record))
         elif kind == "compacted":
+            if previous is not None:
+                return None, False
             break
         elif kind == "event_msg" and isinstance(payload := record.get("payload"), dict):
             if payload.get("type") == "context_compacted":
+                if previous is not None:
+                    return None, False
                 break
             if payload.get("type") in ("exec_command_begin", "exec_command_end"):
-                records.append(record)
+                records.append((start, record))
 
-    if session_state is not None:
-        if session_state.get("current_todo") is None:
-            session_state.pop("current_todo", None)
-        if links:
-            session_state["pr_links"] = list(links.values())
-    tasks, aliases = {}, {}
-    for record in reversed(records):
+    if previous is not None:
+        state.tasks, state.aliases = previous.tasks, previous.aliases
+        if previous.oldest is not None:
+            state.include(previous.oldest)
+        for key, value in previous.session.items():
+            state.session.setdefault(key, value)
+        for key, value in previous.links.items():
+            state.links.setdefault(key, value)
+    tasks, aliases = state.tasks, state.aliases
+    for start, record in reversed(records):
+        had_tasks = bool(tasks)
         stamp = record.get("timestamp")
         if not isinstance(stamp, str):
             stamp = None
@@ -573,12 +613,70 @@ def _background_task_state(handle, end, provider, session_state=None):
                 if isinstance(command, list):
                     command = " ".join(part for part in command if isinstance(part, str))
                 _start_background_task(tasks, identifier, "shell", payload.get("description"), command, stamp)
-    return tasks, aliases
+        if tasks and not had_tasks:
+            state.include(start)
+    return state, complete
+
+
+def _background_task_state(handle, end, provider, session_state=None):
+    state, _ = _scan_background_state(handle, end, provider, session_state is not None)
+    if session_state is not None:
+        state.update_page(session_state)
+    return state.tasks, state.aliases
 
 
 def _background_tasks(handle, end, provider, session_state=None):
     tasks, _ = _background_task_state(handle, end, provider, session_state)
     return list(tasks.values())
+
+
+def _read_background_cache(path):
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_BACKGROUND_CACHE_BYTES + 1)
+        digest, _, payload = data.partition(b"\n")
+        if len(data) <= MAX_BACKGROUND_CACHE_BYTES and hashlib.sha256(payload).hexdigest().encode() == digest:
+            return json.loads(payload)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _transcript_version(stat):
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _cached_background_tasks(handle, stat, provider, page, cache_path, identity):
+    end = stat.st_size
+    version = _transcript_version(stat)
+    cached = _read_background_cache(cache_path)
+    state, complete = None, False
+    if cached.get("identity") == identity:
+        offset = cached["version"][0]
+        previous = _BackgroundState(**cached["state"])
+        floor = max(0, end - MAX_BACKGROUND_TASK_BYTES)
+        if cached["version"] == version:
+            state = previous
+        # If any contributing evidence aged out of the scan window, replay
+        # that window so stale tasks, aliases and session fields disappear.
+        elif offset < end and (not floor or (offset > floor and (previous.oldest is None or previous.oldest > floor))):
+            state, complete = _scan_background_state(handle, end, provider, provider == "claude",
+                                                     offset=offset, previous=previous)
+    if state is None:
+        state, complete = _scan_background_state(handle, end, provider, provider == "claude")
+    if complete:
+        # A partial JSONL record stays outside the cache so the next read
+        # retries it from its start. Publish only a stable file snapshot.
+        try:
+            payload = json.dumps({"identity": identity, "version": version, "state": vars(state)}, separators=(",", ":")).encode()
+            data = hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
+            if len(data) <= MAX_BACKGROUND_CACHE_BYTES and _transcript_version(os.fstat(handle.fileno())) == version:
+                cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write(cache_path, data, mode=0o600)
+        except OSError:
+            pass
+    state.update_page(page)
+    return list(state.tasks.values())
 
 
 def _claude_todo(record):
@@ -601,16 +699,23 @@ def _claude_session_record(record, state, links):
     kind = record.get("type")
     if kind == "permission-mode":
         mode = record.get("permissionMode")
-        if isinstance(mode, str) and mode.strip():
-            state.setdefault("permission_mode", _redact(mode))
+        if isinstance(mode, str) and mode.strip() and "permission_mode" not in state:
+            state["permission_mode"] = _redact(mode)
+            return True
     elif kind == "pr-link":
         url, number = record.get("prUrl"), record.get("prNumber")
         if isinstance(url, str) and re.fullmatch(r"https?://[^/\s]+/\S+", url) and type(number) is int and number > 0:
-            links.setdefault(url, {"url": _redact(url), "number": number})
+            # Deduplicate by the original URL without storing it unredacted.
+            key = hashlib.sha256(url.encode("utf-8", errors="surrogatepass")).hexdigest()
+            if key not in links:
+                links[key] = {"url": _redact(url), "number": number}
+                return True
     elif "current_todo" not in state:
         seen_todo, todo = _claude_todo(record)
         if seen_todo:
             state["current_todo"] = _redact(todo) if isinstance(todo, str) and todo.strip() else None
+            return True
+    return False
 
 
 def _turn_end(duration, stamp):
@@ -858,7 +963,7 @@ def _validate_page_options(limit, tail, cursor, before):
 def read_conversation(provider, auth_home=None, *, conversation_id=None, started_at=None,
                       terminal_transcript=None, cursor=None, limit=100, fallback_to_recency=False,
                       tail=None, before=None, cwd=None, pid=None, process_identity=None,
-                      remote_endpoint=None):
+                      remote_endpoint=None, base_dir=None):
     """Read a conversation page, optionally bound to a live native process.
 
     Process selection never uses saved session IDs or recency. Keep the returned
@@ -869,7 +974,7 @@ def read_conversation(provider, auth_home=None, *, conversation_id=None, started
     page = _read_conversation_any(provider, auth_home, conversation_id=conversation_id, started_at=started_at,
                                   terminal_transcript=terminal_transcript, cursor=cursor, limit=limit,
                                   fallback_to_recency=fallback_to_recency, tail=tail, before=before, cwd=cwd, pid=pid,
-                                  process_identity=process_identity, remote_endpoint=remote_endpoint)
+                                  process_identity=process_identity, remote_endpoint=remote_endpoint, base_dir=base_dir)
     context = _context_use(provider, auth_home)
     return {**page, "context": context} if context and isinstance(page, dict) else page
 
@@ -900,10 +1005,10 @@ def _context_use(provider, auth_home):
 def _read_conversation_any(provider, auth_home=None, *, conversation_id=None, started_at=None,
                            terminal_transcript=None, cursor=None, limit=100, fallback_to_recency=False,
                            tail=None, before=None, cwd=None, pid=None, process_identity=None,
-                           remote_endpoint=None):
+                           remote_endpoint=None, base_dir=None):
     options = dict(conversation_id=conversation_id, started_at=started_at,
                    terminal_transcript=terminal_transcript, cursor=cursor, limit=limit,
-                   fallback_to_recency=fallback_to_recency, tail=tail, before=before, cwd=cwd)
+                   fallback_to_recency=fallback_to_recency, tail=tail, before=before, cwd=cwd, base_dir=base_dir)
     if pid is None and process_identity is None:
         return _read_conversation_page(provider, auth_home, **options)
     if conversation_id is not None or cwd is not None or started_at is not None or terminal_transcript is not None:
@@ -923,7 +1028,7 @@ def _read_conversation_any(provider, auth_home=None, *, conversation_id=None, st
     if evidence is None:
         return page
     selected = _read_conversation_page(provider, auth_home, limit=limit, tail=tail,
-                                       _transcript=evidence[1], _file_identity=evidence[2])
+                                       _transcript=evidence[1], _file_identity=evidence[2], base_dir=base_dir)
     checked, current = resolve_process_conversation(provider, auth_home, process_identity=resolution["process_identity"],
                                                     remote_endpoint=remote_endpoint)
     if current != evidence or checked != resolution:
@@ -938,7 +1043,7 @@ def _read_conversation_any(provider, auth_home=None, *, conversation_id=None, st
 
 def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, started_at=None,
                       terminal_transcript=None, cursor=None, limit=100, fallback_to_recency=False, tail=None, before=None, cwd=None,
-                      _transcript=None, _file_identity=None):
+                      _transcript=None, _file_identity=None, base_dir=None):
     """Return a JSON-serializable page; pass next_cursor back unchanged to poll.
 
     Entries follow file/block order. Cursors bind a byte offset and block index
@@ -986,8 +1091,14 @@ def _read_conversation_page(provider, auth_home=None, *, conversation_id=None, s
             stat = os.fstat(handle.fileno())
             if _file_identity is not None and (stat.st_dev, stat.st_ino) != _file_identity:
                 return {**page, "status": "unavailable", "reason": "evidence_changed"}
-            identity = hashlib.sha256(f"{provider}:{os.path.realpath(path)}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
-            page["background_tasks"] = _background_tasks(handle, stat.st_size, provider, page if provider == "claude" else None)
+            source = f"{provider}:{os.path.realpath(path)}"
+            identity = hashlib.sha256(f"{source}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+            if base_dir and provider in ("claude", "codex"):
+                name = hashlib.sha256(source.encode()).hexdigest()
+                cache_path = Path(base_dir, "state", "conversation-cache", f"{name}.v1")
+                page["background_tasks"] = _cached_background_tasks(handle, stat, provider, page, cache_path, identity)
+            else:
+                page["background_tasks"] = _background_tasks(handle, stat.st_size, provider, page if provider == "claude" else None)
             if tail is not None or before is not None:
                 return _read_tail(handle, stat, identity, provider, page, tail if tail is not None else limit, before)
             offset, index, names = 0, 0, {}

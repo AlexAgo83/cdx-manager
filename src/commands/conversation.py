@@ -68,6 +68,7 @@ def handle_conversation(rest, ctx):
         remote_endpoint=_remote_endpoint(ctx, session, pid if pid is not None else _identity_pid(parsed["process_identity"])) if process_selected else None,
         cwd=parsed["cwd"], started_at=parsed["since"],
         cursor=parsed["cursor"], limit=limit, tail=tail, before=parsed["before"], fallback_to_recency=not process_selected and not parsed["conversation"],
+        base_dir=ctx["service"].get("base_dir"),
     )
     _write_json(ctx, _json_success("conversation", "Conversation page loaded.", session=session["name"], **page))
     return 0

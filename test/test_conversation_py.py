@@ -3,11 +3,14 @@
 import base64
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from src import conversation
 from src.conversation import MAX_BACKGROUND_TASK_BYTES, MAX_CURSOR_NAMES_BYTES, MAX_LINE_BYTES, read_background_tasks, read_conversation
 from src.errors import CdxError
 
@@ -110,6 +113,156 @@ def test_background_tasks_read_at_most_the_scan_budget(tmp_path):
         with patch.object(handle, "read", wraps=handle.read) as read_bytes:
             assert read_background_tasks("claude", tmp_path, CONVERSATION) == []
             assert read_bytes.call_count == 1
+
+
+@pytest.fixture
+def background_cache(tmp_path):
+    profile, state_home = tmp_path / "profile", tmp_path / "cdx"
+    path = profile / ".claude" / "projects" / "example" / f"{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    return ("claude", profile, path), state_home
+
+
+def _append_transcript(path, *records):
+    with path.open("ab") as handle:
+        for record in records:
+            handle.write(record if isinstance(record, bytes) else json.dumps(record).encode() + b"\n")
+
+
+def _compare_background_pages(background_cache):
+    transcript, state_home = background_cache
+    expected = read(transcript, tail=1)
+    cached = read(transcript, tail=1, base_dir=state_home)
+    assert cached == expected
+    return cached
+
+
+def _cache_file(state_home):
+    path, = (state_home / "state" / "conversation-cache").iterdir()
+    return path
+
+
+def _permission_mode(mode):
+    return {"type": "permission-mode", "permissionMode": mode}
+
+
+def _pr_link(number, url_number=None):
+    return {"type": "pr-link", "prNumber": number, "prUrl": f"https://github.com/example/project/pull/{url_number or number}"}
+
+
+def test_background_cache_merges_appends(background_cache):
+    (_, _, path), state_home = background_cache
+    _, _, _, launch, alias, *_ = (FIXTURES / "claude-background-tasks.jsonl").read_bytes().splitlines(keepends=True)
+    todo = {"type": "attachment", "attachment": {"type": "task_status", "status": "in_progress", "description": "Review the build"}}
+    _append_transcript(path, launch, alias, todo, _permission_mode("plan"), _pr_link(1))
+    started = _compare_background_pages(background_cache)
+    assert started["current_todo"] == "Review the build"
+    assert {task["state"] for task in started["background_tasks"]} == {"running"}
+    cache_file = _cache_file(state_home)
+    if os.name != "nt":
+        assert stat.S_IMODE(cache_file.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+
+    todo["attachment"]["description"] = "Review the docs"
+    _append_transcript(path, todo, _permission_mode("default"), _pr_link(2))
+    running = _compare_background_pages(background_cache)
+    assert running["background_tasks"] == started["background_tasks"]
+    assert running["current_todo"] == "Review the docs"
+    assert running["permission_mode"] == "default"
+    assert [link["number"] for link in running["pr_links"]] == [2, 1]
+
+    notice = "<task-notification><task-id>wf01</task-id><status>completed</status></task-notification>"
+    ended_at = "2026-11-04T10:08:00Z"
+    end = json.dumps({**_message_record("claude", "user", notice), "timestamp": ended_at}).encode()
+    _append_transcript(path, end)
+    assert _compare_background_pages(background_cache)["background_tasks"] == running["background_tasks"]
+    todo["attachment"]["status"] = "completed"
+    _append_transcript(path, b"\n", todo, _pr_link(3, url_number=1))
+    ended = _compare_background_pages(background_cache)
+    assert ended["background_tasks"][-1] == {**running["background_tasks"][-1], "state": "completed", "ended_at": ended_at}
+    assert "current_todo" not in ended
+    assert [link["number"] for link in ended["pr_links"]] == [3, 2]
+    assert _compare_background_pages(background_cache) == ended
+
+
+@pytest.mark.parametrize("change", ["shrink", "replace", "corrupt", "compact"])
+def test_background_cache_rebuilds(background_cache, change):
+    (_, _, path), state_home = background_cache
+    launch, compact, *_ = (FIXTURES / "claude-background-tasks.jsonl").read_bytes().splitlines(keepends=True)
+    _append_transcript(path, launch, _permission_mode("plan"), _pr_link(1))
+    assert _compare_background_pages(background_cache)["background_tasks"]
+    if change == "shrink":
+        path.write_bytes(b"")
+    elif change == "replace":
+        # A larger replacement would look like an append without the inode check.
+        replacement = path.with_suffix(".new")
+        replacement.write_bytes(b"\n" * path.stat().st_size)
+        _append_transcript(replacement, _permission_mode("default"))
+        replacement.replace(path)
+    elif change == "corrupt":
+        cache_file = _cache_file(state_home)
+        cache_file.write_bytes(cache_file.read_bytes()[:-1])
+    else:
+        _append_transcript(path, compact)
+
+    with patch.object(conversation, "_scan_background_state", wraps=conversation._scan_background_state) as scan:
+        cached = read(background_cache[0], tail=1, base_dir=state_home)
+        scans = [call.kwargs for call in scan.call_args_list if call.args[3]]
+        assert scans[-1] == {}
+        if change == "compact":
+            assert scans[0]["offset"] > 0
+    assert cached == read(background_cache[0], tail=1)
+    assert bool(cached["background_tasks"]) == (change == "corrupt")
+    if change == "compact":
+        assert cached["permission_mode"] == "plan"
+        assert cached["pr_links"][0]["number"] == 1
+
+
+def test_background_cache_expires_evidence_at_scan_floor(background_cache, monkeypatch):
+    (_, _, path), _ = background_cache
+    launch = (FIXTURES / "claude-background-tasks.jsonl").read_bytes().splitlines(keepends=True)[0]
+    _append_transcript(path, b"\n", launch)
+    mode_start = path.stat().st_size
+    _append_transcript(path, _permission_mode("plan"))
+    link_start = path.stat().st_size
+    _append_transcript(path, _pr_link(1))
+    monkeypatch.setattr(conversation, "MAX_BACKGROUND_TASK_BYTES", path.stat().st_size)
+    assert _compare_background_pages(background_cache)["background_tasks"]
+    _append_transcript(path, b"\n")
+    assert _compare_background_pages(background_cache)["background_tasks"] == []
+    _append_transcript(path, b"\n" * (mode_start - 1))
+    page = _compare_background_pages(background_cache)
+    assert "permission_mode" not in page
+    assert "pr_links" in page
+    _append_transcript(path, b"\n" * (link_start - mode_start))
+    page = _compare_background_pages(background_cache)
+    assert "pr_links" not in page
+
+
+def test_background_cache_reads_only_appended_bytes(background_cache):
+    (_, _, path), state_home = background_cache
+    line = json.dumps(_message_record("claude", "assistant", "Synthetic history " * 64)).encode() + b"\n"
+    path.write_bytes(line * (15_000_000 // len(line)))
+    _append_transcript(path, _permission_mode("plan"))
+    cache_path = state_home / "state" / "conversation-cache" / "snapshot.v1"
+
+    def snapshot(handle):
+        state = {}
+        conversation._cached_background_tasks(handle, os.fstat(handle.fileno()), "claude", state, cache_path, "synthetic")
+        return state
+
+    with path.open("rb") as handle, patch.object(handle, "read", wraps=handle.read) as reads:
+        assert snapshot(handle) == {"permission_mode": "plan"}
+        assert sum(call.args[0] for call in reads.call_args_list) == MAX_BACKGROUND_TASK_BYTES
+
+    _append_transcript(path, line)
+    with path.open("rb") as handle, patch.object(handle, "read", wraps=handle.read) as reads:
+        assert snapshot(handle) == {"permission_mode": "plan"}
+        reads.assert_called_once_with(len(line))
+        reads.reset_mock()
+        assert snapshot(handle) == {"permission_mode": "plan"}
+        reads.assert_not_called()
 
 
 @pytest.fixture
