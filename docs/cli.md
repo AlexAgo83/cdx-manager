@@ -6,6 +6,9 @@
 |---|---|
 | `cdx` | List all sessions with last-updated timestamps |
 | `cdx --json` | List all sessions as a machine-readable JSON payload |
+| `cdx list [--json]` / `cdx ls [--json]` | List sessions explicitly |
+| `cdx serve [--status]` | Run or check the owner-only [local polling server](#local-polling-server) |
+| `cdx call <command> [<args>...]` | Use the polling socket when available, with an in-process CLI fallback |
 | `cdx <name>` | Launch a session (checks auth first) |
 | `cdx <name> [--on-busy fail\|ask\|allow] [--json]` | Launch a session; `--json` returns a structured success payload after the interactive run ends |
 | `cdx <name> --on-busy allow` | Launch a second session on a busy profile without prompting, including without a terminal or with `--json`; the existing shared-login warning goes to stderr so JSON stdout stays parseable. Also accepts `--on-busy=allow`. Works with `--task`, `--dir`, `--prompt`, `--prompt-file` and both resume forms (`cdx resume <name>` and `cdx <name> --resume`). |
@@ -566,6 +569,54 @@ cdx run-tail <run_id> --lines 50 --json
 ```
 
 It returns the last lines of the run's own `stdout_path` plus its current status, whether the run is still going or already finished. Lines are raw provider output, not summarized. Undecodable bytes come back with replacement characters rather than failing the call.
+
+### Local polling server
+
+Start `cdx serve` in the foreground on Unix. Check it with `cdx serve --status`,
+which exits with status 1 when the server is unavailable. The server listens
+on `$CDX_HOME/state/serve.sock` (by default `~/.cdx/state/serve.sock`). The
+state directory is mode `0700` and the socket is mode `0600`. CDX_HOME must
+belong to the current user, with writes restricted to that user. A second
+server refuses to start while the socket has a live listener. A later start
+replaces a stale socket. The server removes its socket on shutdown and exits
+when the installed version or launcher target changes.
+
+A persistent client can connect directly or use
+`from cdx_manager.local_client import request` in Python. Open one connection
+per call, send one UTF-8 JSON object followed by a newline, and read one
+newline-terminated response. For example, this request omits the optional
+`stdin` string and sets a five-second timeout:
+
+```json
+{"argv":["configs","--json"],"timeout":5}
+```
+
+Each response contains `returncode`, `stdout`, and `stderr`. The output
+matches a non-interactive CLI invocation with the same arguments, environment,
+working directory, and backing state. There is a 1 MiB request limit.
+`timeout` accepts positive seconds up to 3600 and defaults to 30. A timeout
+returns exit code 124. A command already running can finish its bookkeeping
+after its response deadline.
+
+The server accepts `status`, `agents`, `configs`, `conversation`, `history`,
+`send <name> [--pid PID] --status`, `runs`, `run-status`, `run-tail`, and
+the list forms `cdx`, `cdx --json`, `cdx list`, and `cdx ls`. Each runs
+through the normal CLI handlers, including their cache and observation
+updates. Commands that need the ordinary CLI, such as a history backfill
+with `--apply`, a message send, or run polling that needs a provider-native
+background reconciliation, return status 2 and `not served, run the CLI\n`
+on stderr. Python's `request` returns `None` on this response or an unavailable
+socket, so the caller can use its existing subprocess path.
+
+For pipelines, `cdx call status --cached --json` tries the socket and falls
+back to the ordinary CLI in the same process. Socket requests share the
+server's startup directory and environment, with independent argument lists
+and streams. `cdx call` checks that the caller's context matches and uses the
+ordinary CLI for a different context or a terminal. Python callers can pass
+`match_context=True` to make the same directory and environment check.
+Start the server with the context your pollers need. To avoid interpreter
+startup on every poll, keep the Python client running or speak the socket
+protocol directly.
 
 ### Agent signals
 

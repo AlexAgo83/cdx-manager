@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 from .errors import CdxError
@@ -81,11 +82,13 @@ def _file_lock(lock_path):
                     raise CdxError(f"Failed to unlock session store: {error}") from error
 
 
-def create_session_store(base_dir):
+def create_session_store(base_dir, *, cache_sessions=False):
     store_file = os.path.join(base_dir, "sessions.json")
     lock_file = os.path.join(base_dir, ".sessions.lock")
     state_dir = os.path.join(base_dir, "state")
     launch_history_file = os.path.join(state_dir, "launch_history.jsonl")
+    cached_identity = None
+    cached_sessions = None
 
     def _state_file_path(name):
         return os.path.join(state_dir, f"{_encode(name)}.json")
@@ -95,6 +98,19 @@ def create_session_store(base_dir):
         return quote(name, safe="")
 
     def _load():
+        nonlocal cached_identity, cached_sessions
+        if cache_sessions:
+            try:
+                entry = os.stat(store_file)
+            except FileNotFoundError:
+                cached_identity = cached_sessions = None
+                return []
+            identity = (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
+            if identity != cached_identity:
+                cached_sessions = _read_json(store_file, {"version": 1, "sessions": []}).get("sessions", [])
+                cached_identity = identity
+            # Callers can mutate nested session data after releasing the store lock.
+            return deepcopy(cached_sessions)
         data = _read_json(store_file, {"version": 1, "sessions": []})
         return data.get("sessions", [])
 

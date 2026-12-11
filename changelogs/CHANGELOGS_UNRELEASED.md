@@ -1,5 +1,14 @@
 # Unreleased
 
+- Add `cdx serve` for concurrent local polling over an owner-only Unix socket,
+  `cdx serve --status` for availability checks, and `cdx call` for CLI fallback.
+  From the installed wheel on a Linux worker with one fixture session,
+  median per-call time for a persistent Python client versus a fresh CLI
+  process was 1.88 ms versus 81.57 ms for `configs --json` and 2.35 ms versus
+  82.16 ms for `status --cached --json` (31 interleaved calls per command and
+  mode). Starting a fresh `cdx call` process took 83.32 ms and 85.24 ms,
+  respectively.
+
 - Cache Claude and Codex conversation snapshots under `CDX_HOME/state` with
   private, atomic writes. Follow-up reads scan appended records, and rebuild
   when the transcript shrinks, is replaced, is compacted, or its cached

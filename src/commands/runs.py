@@ -28,7 +28,7 @@ from ..cli_args import (
 )
 from ..cli_helpers import API_SCHEMA_VERSION, _json_failure, _json_success, _write_json
 from ..config import PROVIDER_CLAUDE, PROVIDER_OLLAMA, split_extra_args
-from ..errors import CdxError
+from ..errors import CdxError, LocalServeFallback
 from ..fs_utils import atomic_write
 from ..interactive_usage import MATCH_CONVERSATION_ID, MEASURED_KEYS, extract_interactive_usage, usage_delta
 from ..launch_trust import ensure_trusted
@@ -422,8 +422,7 @@ def _reconcile_background_runs(ctx):
     including the usage and final result read back from the session transcript,
     which is the only place a `--bg` run records them.
 
-    Never raises: a provider that is slow, missing, or unparseable must not
-    take down `cdx runs`.
+    Provider errors leave the run unchanged so it can be checked again.
     """
     registry = _run_registry(ctx)
     try:
@@ -436,6 +435,8 @@ def _reconcile_background_runs(ctx):
         session = ctx["service"]["get_session"](run.get("session") or "")
         if not session:
             continue
+        if ctx.get("options", {}).get("local_serve"):
+            raise LocalServeFallback
         auth_home = session.get("authHome")
         env = {**os.environ, "HOME": auth_home} if auth_home else None
         try:

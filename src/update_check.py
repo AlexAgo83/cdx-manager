@@ -6,6 +6,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
+from .fs_utils import atomic_write
+
 UPDATE_CHECK_TTL_SECONDS = 60 * 60
 LATEST_RELEASE_URL = "https://api.github.com/repos/AlexAgo83/cdx-manager/releases/latest"
 LOGICS_MANAGER_LATEST_URL = "https://registry.npmjs.org/@grifhinz%2Flogics-manager/latest"
@@ -55,10 +57,7 @@ def _read_cache(path):
 
 
 def _write_cache(path, payload):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
-        handle.write("\n")
+    atomic_write(path, json.dumps(payload, indent=2) + "\n")
 
 
 def _github_token(env=None):
@@ -142,6 +141,7 @@ def _installed_logics_manager_version(env=None, runner=None):
     try:
         result = runner(
             [executable, "--version"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=2,
