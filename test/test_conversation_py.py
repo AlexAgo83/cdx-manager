@@ -449,6 +449,17 @@ def test_redaction(transcript):
     assert "[REDACTED]" in page["entries"][0]["text"]
 
 
+def test_vault_reference_by_name_is_kept_and_values_are_still_hidden(transcript):
+    provider, _, path = transcript
+    text = "[secret: SUNO_API] secret: fake-value-for-testing"
+    message = {"role": "user", "content": text}
+    record = {"type": "response_item", "payload": {"type": "message", **message}} if provider == "codex" else {"type": "user", "message": message}
+    path.write_text(json.dumps(record) + "\n")
+    entry = read(transcript)["entries"][0]["text"]
+    assert entry.startswith("[secret: SUNO_API]")
+    assert "fake-value" not in entry
+
+
 def _message_record(provider, role, text):
     message = {"role": role, "content": text}
     return {"type": "response_item", "payload": message} if provider == "codex" else {"type": role, "message": message}
