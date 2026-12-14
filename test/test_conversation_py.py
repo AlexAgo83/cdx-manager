@@ -1082,3 +1082,20 @@ def test_background_subagent_flag_written_as_a_string_is_a_background_task():
     assert launch("true")[:2] == ("toolu_agent", "subagent")
     assert launch(True)[:2] == ("toolu_agent", "subagent")
     assert launch(False) is None and launch("false") is None
+
+
+def test_claude_thinking_updates_are_assistant_entries(tmp_path):
+    # Claude Code prints "updates" thinking in the terminal ("· summary"); the chat must show it too.
+    path = tmp_path / ".claude" / "projects" / "example" / f"{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True)
+    at = "2026-12-14T15:09:26Z"
+    def record(display, *blocks):
+        return json.dumps({"type": "assistant", "timestamp": at, **({"thinkingDisplay": display} if display else {}),
+                           "message": {"role": "assistant", "content": list(blocks)}})
+    path.write_text("\n".join([
+        record("updates", {"type": "thinking", "thinking": "Je corrige le sol.\n\n", "signature": "s"}),
+        record("updates", {"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": "Fait."}),
+        record(None, {"type": "thinking", "thinking": "private", "signature": "s"}),
+    ]) + "\n")
+    page = read_conversation("claude", str(tmp_path), conversation_id=CONVERSATION)
+    assert [(e["role"], e["text"]) for e in page["entries"]] == [("assistant", "Je corrige le sol."), ("assistant", "Fait.")]
