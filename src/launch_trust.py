@@ -6,7 +6,9 @@ settings, each on unless set off, make cdx record the answer in the provider's
 own configuration inside the session's home, the same record the provider
 writes when a person accepts the prompt. `auto_trust_folder`:
 
-- Claude Code: `projects[<folder>].hasTrustDialogAccepted` in `<home>/.claude.json`.
+- Claude Code: `projects[<folder>].hasTrustDialogAccepted` in `<home>/.claude.json`, and the
+  approval of CLAUDE.md imports from outside the folder (`hasClaudeMdExternalIncludesApproved`,
+  `hasClaudeMdExternalIncludesWarningShown`), asked once per folder as well.
 - Codex: `[projects."<folder>"] trust_level = "trusted"` in `<home>/config.toml`.
 - Antigravity: `trustedWorkspaces` in `<home>/.gemini/antigravity-cli/settings.json`.
 
@@ -30,6 +32,8 @@ from .agent_notify import _read_json, _write_json
 from .antigravity_status import _directory as antigravity_directory
 
 PENDING_HOOK_STATES = ("untrusted", "modified")
+CLAUDE_TRUST_FLAGS = ("hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved",
+                      "hasClaudeMdExternalIncludesWarningShown")
 
 
 def auto_trust_folder(session):
@@ -88,8 +92,8 @@ def _trust_claude(home, paths):
     for key in map(claude_project_key, paths):
         entry = projects.get(key)
         entry = entry if isinstance(entry, dict) else {}
-        if entry.get("hasTrustDialogAccepted") is not True:
-            projects[key] = {**entry, "hasTrustDialogAccepted": True}
+        if any(entry.get(flag) is not True for flag in CLAUDE_TRUST_FLAGS):
+            projects[key] = {**entry, **dict.fromkeys(CLAUDE_TRUST_FLAGS, True)}
             changed = True
     if not changed:
         return None
