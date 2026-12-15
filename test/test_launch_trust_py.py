@@ -125,7 +125,8 @@ class LaunchTrustTests(unittest.TestCase):
         self.assertEqual(document["numStartups"], 4)
         self.assertEqual(document["projects"]["/elsewhere"], {"hasTrustDialogAccepted": False, "allowedTools": ["Read"]})
         self.assertEqual(document["projects"][claude_project_key(self.folder)],
-                         {"allowedTools": ["Bash"], "lastCost": 1.5, "hasTrustDialogAccepted": True})
+                         {"allowedTools": ["Bash"], "lastCost": 1.5, "hasTrustDialogAccepted": True,
+                          "hasClaudeMdExternalIncludesApproved": True, "hasClaudeMdExternalIncludesWarningShown": True})
         self.assertEqual(_read(other), {"projects": {}})
 
     def test_claude_trust_is_idempotent_and_creates_a_missing_config(self):
