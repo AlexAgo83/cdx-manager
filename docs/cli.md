@@ -910,7 +910,8 @@ independent of the entry limit or cursor.
 | `permission_mode` | Value of the latest recorded `permission-mode` entry. |
 | `pr_links` | Distinct pull request links, each with a redacted `url` and integer `number`, newest record first. |
 
-`cdx schema --json` lists the added fields under `outputs.conversation`.
+`cdx schema --json` lists these fields and the assistant `progress` entry kind
+under `outputs.conversation`.
 
 ### Resolve the conversation of a live Codex process
 

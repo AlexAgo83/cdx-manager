@@ -258,12 +258,15 @@ providers report a `null` scope. A missing explicit ID still reports
 `transcript_not_found`.
 
 The normal cdx JSON envelope includes `status`, `reason`, `provider`, `session`,
-`entries`, `next_cursor`, and `has_more`. Each entry has exactly `role`
+`entries`, `next_cursor`, and `has_more`. Message and tool entries include `role`
 (`user`, `assistant`, `tool`, or `error`), `text`, `tool_name`, `tool_summary`, `at`, and
 `id`. Missing values are `null`; normal tool text is empty. Entries follow file and
 content-block order, with stable IDs for the same file position. Timestamps are
 provider timestamps when valid. Tool calls/results have a name and a short
-summary; arguments, results, attachments, and reasoning blocks are omitted.
+summary. Claude's terminal progress summaries (thinking blocks with
+`thinkingDisplay: "updates"`) have `role: "assistant"` and `kind: "progress"`.
+Ordinary assistant replies omit `kind`. Arguments, results, attachments, and
+other reasoning blocks are omitted.
 Result names are recovered from recent calls, otherwise `tool`. The cache holds
 up to 100 names and is trimmed oldest first to 2 KiB of compact JSON when saved
 in a cursor. Existing version-1 cursors with larger caches remain readable.
