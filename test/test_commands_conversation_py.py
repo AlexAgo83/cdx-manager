@@ -128,7 +128,8 @@ def test_schema_describes_conversation_terminal_fields():
     stdout = io.StringIO()
     assert main(["schema", "--json"], {"stdout": stdout, "stderr": io.StringIO()}) == 0
     conversation = json.loads(stdout.getvalue())["outputs"]["conversation"]
-    assert set(conversation["entries"]["additional_kinds"]) == {"turn_end", "recap", "task_event"}
+    assert set(conversation["entries"]["additional_kinds"]) == {"progress", "turn_end", "recap", "task_event"}
+    assert conversation["entries"]["additional_kinds"]["progress"]["role"] == "assistant"
     assert all(conversation[key]["optional"] for key in ("current_todo", "permission_mode", "pr_links"))
 
 

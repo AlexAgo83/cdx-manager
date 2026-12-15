@@ -247,7 +247,7 @@ def _entries(provider, record, names):
         elif (kind == "thinking" and provider == "claude" and record.get("thinkingDisplay") == "updates"
               and isinstance(block.get("thinking"), str) and block["thinking"].strip()):
             # Claude Code shows these progress updates in the terminal ("· summary"): the chat shows them too.
-            entries.append(_entry(role, block["thinking"].strip(), at=stamp))
+            entries.append({**_entry(role, block["thinking"].strip(), at=stamp), "kind": "progress"})
         elif kind in ("tool_use", "tool_result"):
             name = _tool_name(block, names, kind == "tool_result")
             entry = _entry("tool", name=name, summary="Call recorded" if kind == "tool_use" else "Result recorded", at=stamp)

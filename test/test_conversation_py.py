@@ -1099,3 +1099,6 @@ def test_claude_thinking_updates_are_assistant_entries(tmp_path):
     ]) + "\n")
     page = read_conversation("claude", str(tmp_path), conversation_id=CONVERSATION)
     assert [(e["role"], e["text"]) for e in page["entries"]] == [("assistant", "Je corrige le sol."), ("assistant", "Fait.")]
+    progress, reply = page["entries"]
+    assert progress["kind"] == "progress"
+    assert "kind" not in reply

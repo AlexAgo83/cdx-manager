@@ -535,6 +535,7 @@ def cdx_schema():
                 "entries": {
                     "type": "array",
                     "additional_kinds": {
+                        "progress": {"role": "assistant", "text": "string (Claude)"},
                         "turn_end": {"duration_ms": "integer", "running_tasks": "optional object mapping task kinds to counts (Claude)"},
                         "recap": {"text": "string (Claude)"},
                         "task_event": {
