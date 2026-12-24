@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from src.run_failover import (
+    claude_usage_limit_message,
     failover_reason,
     looks_model_at_capacity,
     looks_rate_limited,
@@ -50,6 +51,16 @@ class LooksRateLimitedTests(unittest.TestCase):
             "type": "result", "is_error": True, "result": "Usage limit reached for this account.",
         }))
         self.assertTrue(looks_rate_limited("claude", run_info))
+
+    def test_claude_weekly_limit_still_requires_status_confirmation_to_fail_over(self):
+        message = "You've hit your weekly limit · resets 5pm"
+        run_info = _stdout(json.dumps({
+            "type": "result", "is_error": True, "api_error_status": 429, "result": message,
+        }))
+        self.assertEqual(claude_usage_limit_message("claude", run_info), message)
+        self.assertIsNone(failover_reason("claude", run_info, {"remaining_week_pct": 75}))
+        self.assertEqual(failover_reason("claude", run_info, {"remaining_week_pct": 0}),
+                         "provider_reported_exhaustion")
 
     def test_assistant_prose_about_rate_limits_is_not_classified(self):
         # The model discussing rate limits must never be able to trigger a
@@ -206,6 +217,11 @@ class RealClaudeRateLimitPayloadTests(unittest.TestCase):
     def test_corroboration_stops_it(self):
         healthy = {"remaining_5h_pct": 90, "remaining_week_pct": 90}
         self.assertIsNone(failover_reason("claude", _stdout(self.PAYLOAD), healthy))
+
+    def test_model_policy_429_is_not_reported_as_a_usage_limit(self):
+        self.assertIsNone(claude_usage_limit_message(
+            "claude", _stdout(json.dumps({**json.loads(self.PAYLOAD), "api_error_status": 429})),
+        ))
 
     def test_the_same_wording_on_a_spent_account_does_migrate(self):
         self.assertEqual(

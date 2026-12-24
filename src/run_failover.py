@@ -61,6 +61,7 @@ _RATE_LIMIT_MARKERS = (
 # `message` key everywhere, which also excluded the field codex actually puts
 # its error text in, so nothing could ever match.
 _CODEX_ERROR_TYPES = ("error", "turn.failed", "thread.failed")
+_CLAUDE_USAGE_LIMIT = re.compile(r"\bhit your (?:(?:weekly|session|usage) )?limit\b", re.IGNORECASE)
 
 
 def _read_tail(path):
@@ -145,6 +146,27 @@ def _structured_records(provider, text):
     return records
 
 
+def _claude_usage_limit_text(record):
+    if (isinstance(record, dict) and record.get("type") == "result"
+            and record.get("is_error") is True and record.get("api_error_status") == 429):
+        message = record.get("result")
+        # A 429 can also be a model policy error, even with quota remaining.
+        if isinstance(message, str) and _CLAUDE_USAGE_LIMIT.search(message):
+            return message
+    return None
+
+
+def claude_usage_limit_message(provider, run_info):
+    """Return Claude's quota refusal verbatim, including its reset time."""
+    if provider != PROVIDER_CLAUDE or run_info.get("timed_out") or run_info.get("returncode") in (None, 0):
+        return None
+    for record in _structured_records(provider, _read_tail(run_info.get("stdout_path"))):
+        message = _claude_usage_limit_text(record)
+        if message:
+            return message
+    return None
+
+
 def looks_rate_limited(provider, run_info):
     """Whether the provider's structured output says the account is exhausted.
 
@@ -159,6 +181,8 @@ def looks_rate_limited(provider, run_info):
     if run_info.get("returncode") == 0:
         return False
     for record in _structured_records(provider, _read_tail(run_info.get("stdout_path"))):
+        if provider == PROVIDER_CLAUDE and _claude_usage_limit_text(record):
+            return True
         if _mentions_exhaustion(_error_texts(provider, record)):
             return True
     return False

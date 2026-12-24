@@ -63,6 +63,7 @@ from ..run_failover import (
     CAPACITY_RETRY_DELAYS,
     MAX_FAILOVER_TRANSITIONS,
     capacity_models,
+    claude_usage_limit_message,
     failover_reason,
     looks_model_at_capacity,
 )
@@ -1108,6 +1109,10 @@ def handle_run(rest, ctx):
                                 cost_usd=None, cost_status="unknown", budget_status="unverifiable")
             elif parsed.get("budget") is not None and (run_info.get("budget_exceeded") or spent_usd >= parsed["budget"]):
                 run_info.update(budget_exceeded=True, returncode=125, cost_usd=spent_usd)
+            else:
+                usage_limit_message = claude_usage_limit_message(run_session.get("provider"), run_info)
+                if usage_limit_message:
+                    run_info.update(provider_error="usage_limit_reached", provider_message=usage_limit_message)
             attempt_observations.append({
                 "attempt": attempt, "attempt_id": run_info.get("attempt_id"),
                 "session": run_session["name"], "provider": run_session["provider"],
@@ -1273,6 +1278,8 @@ def handle_run(rest, ctx):
             message = "Provider process timed out."
         else:
             message = "Provider process exited with a non-zero status."
+        if failover_error_code in ("failover_exhausted", "failover_limit_reached") and run_info.get("provider_message"):
+            message = f"{message} {run_info['provider_message']}"
         error = CdxError(message, run_info.get("returncode") or 1)
         final_payload = run_result_payload(
             API_SCHEMA_VERSION,

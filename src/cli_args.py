@@ -624,6 +624,7 @@ def cdx_schema():
                 "provider_start_failed",
                 "provider_failed",
                 "provider_timeout",
+                "usage_limit_reached",
                 "budget_exceeded",
                 "budget_unverifiable",
                 "run_cancelled",

@@ -577,6 +577,60 @@ class RunsCommandTests(CliTestBase):
                     self.assertEqual(payload["error"]["code"], "budget_unverifiable")
                     self.assertEqual(len(service["get_launch_history"]("work", limit=0)), 1)
 
+    def test_budgeted_claude_usage_limit_reports_reset_and_allows_failover(self):
+        message = "You've hit your weekly limit · resets 5pm"
+        for measured, failover, successor, expected_error in (
+            (False, False, False, "usage_limit_reached"),
+            (True, False, True, "usage_limit_reached"),
+            (True, True, False, "failover_exhausted"),
+            (True, True, True, None),
+        ):
+            with self.subTest(measured=measured, failover=failover, successor=successor):
+                directory = self.make_temp_dir()
+                service = create_session_service({"base_dir": directory})
+                registry = RunRegistry(directory)
+                sessions = [service["create_session"]("spent", "claude")]
+                if successor:
+                    sessions.append(service["create_session"]("standby", "claude"))
+                for session in sessions:
+                    name = session["name"]
+                    service["update_auth_state"](name, lambda auth: {**auth, "status": "authenticated"})
+                    service["record_status"](name, {"remaining_5h_pct": 75, "remaining_week_pct": 0 if name == "spent" else 75})
+                auth = _AuthHarness(initial_auth={session["authHome"]: True for session in sessions})
+
+                def spawn(_argv, registry=registry, measured=measured, **kwargs):
+                    if registry.list(limit=1)[0]["session"] == "spent":
+                        record = {"type": "result", "is_error": True, "api_error_status": 429, "result": message}
+                        if measured:
+                            record["usage"] = {"input_tokens": 0, "output_tokens": 0}
+                        exit_code = 1
+                    else:
+                        record = {"type": "result", "is_error": False, "result": "Done",
+                                  "model": "claude-opus-5", "usage": {"input_tokens": 10, "output_tokens": 2}}
+                        exit_code = 0
+                    kwargs["stdout"].write(json.dumps(record))
+                    kwargs["stdout"].flush()
+                    return _HeadlessChild(exit_code)
+
+                output = self.make_io()
+                args = ["run", "spent", "--cwd", directory, "--prompt", "Work", "--budget", "1", "--json"]
+                result = main(args + (["--failover"] if failover else []),
+                              self.make_run_ctx(output, service, spawn_headless=spawn, spawn_sync=auth.spawn_sync))
+                payload = json.loads(output["stdout"].getvalue())
+                self.assertEqual(result, 1 if expected_error else 0, payload)
+                self.assertEqual(len(payload["attempts"]), 1 if expected_error else 2)
+                first = payload["attempts"][0]
+                self.assertEqual(first["usage"]["total_tokens"], 0 if measured else None)
+                self.assertEqual(first["cost_usd"], 0.0 if measured else None)
+                if expected_error:
+                    self.assertEqual(payload["error"]["source"], "provider")
+                    self.assertEqual(payload["error"]["code"], expected_error)
+                    self.assertIn(message, payload["error"]["message"])
+                    self.assertEqual(payload["cost_usd"], first["cost_usd"])
+                else:
+                    self.assertEqual(payload["session"], "standby")
+                    self.assertGreater(payload["cost_usd"], 0)
+
     def test_run_budget_detach_uses_cdx_supervisor_and_passes_budget(self):
         directory, service, _session, _transcript = self._continuation_parent()
         for continuation in (False, True):
@@ -2835,7 +2889,7 @@ class RunsCommandTests(CliTestBase):
         # An agent matching exhaustively over the advertised list must not fall
         # through on a code it will certainly see.
         for code in ("invalid_reasoning_effort", "run_not_found", "run_output_unavailable",
-                     "run_output_unreadable", "no_suitable_session", "provider_failed"):
+                     "run_output_unreadable", "no_suitable_session", "provider_failed", "usage_limit_reached"):
             self.assertIn(code, published)
 
     def test_run_detach_spawn_failure_stays_a_json_error(self):
