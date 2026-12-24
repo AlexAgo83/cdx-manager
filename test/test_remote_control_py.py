@@ -110,6 +110,11 @@ def _script(directory, name, body):
     return path
 
 
+@pytest.fixture(autouse=True)
+def clear_session_name(monkeypatch):
+    monkeypatch.delenv("CDX_SESSION_NAME", raising=False)
+
+
 class EndpointTests(unittest.TestCase):
     def setUp(self):
         self.base_dir = tempfile.mkdtemp()
@@ -250,6 +255,36 @@ class EndpointTests(unittest.TestCase):
         self.assertIn("--remote-control on", str(caught.exception))
 
 
+@pytest.mark.parametrize(("session_name", "sender_args", "expected_sender"), [
+    pytest.param("  review-\nagent  ", [], "review-agent", id="session"),
+    pytest.param("review-agent", ["--from", "web chat"], "web chat", id="explicit"),
+    pytest.param("review-agent", ["--from", ""], None, id="explicit-empty"),
+    pytest.param(None, [], None, id="absent"),
+    pytest.param(" \t\n", [], None, id="blank"),
+])
+def test_send_uses_session_name_as_default_sender(tmp_path, monkeypatch, session_name, sender_args, expected_sender):
+    if session_name is not None:
+        monkeypatch.setenv("CDX_SESSION_NAME", session_name)
+    base_dir = str(tmp_path)
+    ctx = {"service": {"base_dir": base_dir}, "out": lambda _: None}
+    expected = {"op": "send", "text": "hello"}
+    if expected_sender is not None:
+        expected["from"] = expected_sender
+    with remote_control.Endpoint(base_dir, "work") as endpoint:
+        assert remote_control.handle_send(["work", *sender_args, "hello"], ctx) == 0
+        assert endpoint.requests.get(timeout=2) == expected
+
+
+@pytest.mark.parametrize("flag", ["-", "--stdin"])
+def test_send_uses_session_name_with_stdin(tmp_path, monkeypatch, flag):
+    monkeypatch.setenv("CDX_SESSION_NAME", "review-agent")
+    base_dir = str(tmp_path)
+    ctx = {"service": {"base_dir": base_dir}, "out": lambda _: None, "prompt_stdin": io.StringIO("hello\n")}
+    with remote_control.Endpoint(base_dir, "work") as endpoint:
+        assert remote_control.handle_send(["work", flag], ctx) == 0
+        assert endpoint.requests.get(timeout=2) == {"op": "send", "text": "hello\n", "from": "review-agent"}
+
+
 @pytest.fixture
 def attachment_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
@@ -304,7 +339,7 @@ def test_send_files_appends_stored_paths_and_preserves_sender(attachment_workspa
         }
 
 
-def test_send_files_uses_environment_override(attachment_workspace):
+def test_send_files_uses_environment_overrides(attachment_workspace):
     workspace, scratch = attachment_workspace
     (workspace / "capture.png").write_bytes(b"image")
     cdx_home = scratch / "cdx"
@@ -312,10 +347,12 @@ def test_send_files_uses_environment_override(attachment_workspace):
     options = {"env": {"CDX_HOME": str(cdx_home)}, "cwd": str(workspace), "stdout": out}
     assert main(["config", "send-uploads", "saved"], options) == 0
     options["env"]["CDX_SEND_UPLOAD_DIR"] = str(scratch / "override")
+    options["env"]["CDX_SESSION_NAME"] = "review-agent"
     with remote_control.Endpoint(str(cdx_home), "work") as endpoint:
         assert main(["send", "work", "--file", "capture.png", "look"], options) == 0
-        prompt = endpoint.requests.get(timeout=2)["text"]
-        assert pathlib.Path(prompt.splitlines()[1]).parent.parent == scratch / "override"
+        request = endpoint.requests.get(timeout=2)
+        assert request["from"] == "review-agent"
+        assert pathlib.Path(request["text"].splitlines()[1]).parent.parent == scratch / "override"
     assert not list((workspace / "saved").iterdir())
 
 
