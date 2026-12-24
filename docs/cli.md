@@ -1019,8 +1019,12 @@ the TUI's tmux pane.
 
 Use `cdx send work --from "web chat" "Please review this"` to show the sender as
 `[web chat]` at the start of the message in Claude and Codex. The option also
-works with `-`, `--stdin`, `--pid`, and `--json`. Sender labels are caller-supplied,
-stripped of control characters and line breaks, and capped at 64 characters.
+works with `-`, `--stdin`, `--pid`, and `--json`. Without `--from`, `cdx send`
+uses the session name from `CDX_SESSION_NAME` when it is set and non-blank.
+This default helps prevent accidental misattribution, and sender labels provide
+no authentication because any local process running as the same user can choose its own label.
+Sender labels are stripped of control characters and line breaks and capped at
+64 characters.
 In Claude, the channel is still named `cdx` and carries the label in its `from`
 attribute. The remote prompt log stores the label in a separate `from` field.
 A missing or empty label is treated as an ordinary message from the user's

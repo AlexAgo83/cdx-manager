@@ -404,11 +404,13 @@ def handle_send(rest, ctx):
         op = tail[0][2:]
     else:
         op = "send"
-        sender = None
         if tail[:1] == ["--from"]:
             if len(tail) < 3:
                 raise CdxError(SEND_USAGE)
             sender, tail = tail[1], tail[2:]
+        else:
+            session_name = ctx.get("env", os.environ).get("CDX_SESSION_NAME", "")
+            sender = session_name if session_name.strip() else None
         files = []
         while tail[:1] == ["--file"]:
             if len(tail) < 3 or not tail[1] or tail[1].startswith("--"):
