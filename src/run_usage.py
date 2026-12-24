@@ -344,12 +344,14 @@ def estimate_cost(usage, model, prices=None):
     A run with mixed observed models and no measured per-model breakdown has
     no usage_model, so its usage remains visible but unpriced.
 
-    An unknown or absent model yields None. Pricing it at a default tier would
-    turn "cdx does not know" into a number someone might believe.
+    Explicitly measured zero usage costs zero at any rate. Otherwise an
+    unknown or absent model yields None.
     """
-    if not model or not isinstance(usage, dict):
+    if not isinstance(usage, dict):
         return None
-    rate = price_entry(model, prices)
+    if usage.get("total_tokens") == 0 and all(usage.get(key) in (None, 0) for key in TOKEN_USAGE_KEYS):
+        return 0.0
+    rate = price_entry(model, prices) if model else None
     if rate is None:
         return None
     per_million = {
