@@ -748,9 +748,9 @@ def handle_history(rest, ctx):
                    and "--detach" not in (entry.get("args") or [])]
     if filtered and not parsed["summary"]:
         entries = entries[:parsed["limit"]]
-    from ..history_content import enrich_history
+    from ..history_content import enrich_history_rows
 
-    entries = [enrich_history(entry, ctx["service"]["get_session"](entry.get("session_name")) or {}) for entry in entries]
+    entries = enrich_history_rows(entries, ctx["service"]["get_session"])
     entries = [{**entry, "parent_run_id": entry.get("parent_run_id"),
                 **cost_fields(entry.get("usage") if is_vouched(entry.get("usage")) else None, entry.get("usage_model"),
                               models=entry.get("usage_models", (entry.get("usage_evidence") or {}).get("models", [])), attribution=entry.get("usage_attribution")),
