@@ -5,12 +5,17 @@ import os
 import re
 import shlex
 import time
+from functools import cache, partial
 
 from .conversation import MAX_LINE_BYTES, MAX_PAGE_BYTES, _entries, _redact
 from .interactive_usage import (
     MAX_TRANSCRIPT_CANDIDATES,
     MAX_TRANSCRIPT_SCAN_SECONDS,
+    TranscriptIndex,
+    _read_codex_metadata,
     _timestamp,
+    _TranscriptScanTimeout,
+    _walk_jsonl,
     conversation_transcript,
     resolve_transcript,
 )
@@ -74,7 +79,7 @@ def first_user_prompt(provider, path):
     return None
 
 
-def _new_codex_id(auth_home, entry):
+def _new_codex_id(auth_home, entry, index=None):
     """Only a unique rollout created in this launch's project/time can identify it."""
     start = _timestamp(entry.get("started_at"))
     end = _timestamp(entry.get("ended_at"))
@@ -82,47 +87,65 @@ def _new_codex_id(auth_home, entry):
     if start is None or not cwd:
         return None
     deadline = time.monotonic() + MAX_TRANSCRIPT_SCAN_SECONDS
-    found = set()
-    count = 0
-    for directory, _, names in os.walk(os.path.join(auth_home, "sessions")):
-        if time.monotonic() >= deadline:
+    if index is None:
+        paths = _walk_jsonl(os.path.join(auth_home, "sessions"), deadline)
+        metadata = _read_codex_metadata
+        realpath = os.path.realpath
+        conversation = partial(conversation_transcript, "codex", auth_home)
+    else:
+        paths = index.codex_paths(deadline)
+        if paths is None or len(paths) > MAX_TRANSCRIPT_CANDIDATES:
             return None
-        for name in names:
-            if time.monotonic() >= deadline:
-                return None
-            if not name.endswith(".jsonl"):
-                continue
-            count += 1
-            if count > MAX_TRANSCRIPT_CANDIDATES:
+        metadata = index.codex_metadata
+        realpath = index.realpath
+        conversation = index.conversation
+
+    found = set()
+    try:
+        for count, path in enumerate(paths, 1):
+            if count > MAX_TRANSCRIPT_CANDIDATES or (index is not None and time.monotonic() >= deadline):
                 return None
             try:
-                with open(os.path.join(directory, name), encoding="utf-8") as handle:
-                    record = json.loads(handle.readline(64 * 1024))
-                payload = record.get("payload") or {}
-                stamp = _timestamp(record.get("timestamp") or payload.get("timestamp"))
-                identifier = payload.get("id") or payload.get("session_id")
-                if (record.get("type") == "session_meta" and stamp is not None and stamp >= start
-                        and (end is None or stamp <= end) and isinstance(payload.get("cwd"), str)
-                        and os.path.realpath(payload["cwd"]) == os.path.realpath(cwd)
-                        and isinstance(identifier, str) and conversation_transcript("codex", auth_home, identifier)):
+                header = metadata(path)
+                if header is None:
+                    continue
+                recorded_cwd, timestamp, identifier = header
+                stamp = _timestamp(timestamp)
+                if (stamp is not None and stamp >= start and (end is None or stamp <= end)
+                        and isinstance(recorded_cwd, str) and realpath(recorded_cwd) == realpath(cwd)
+                        and isinstance(identifier, str) and conversation(identifier)):
                     found.add(identifier)
             except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                 continue
+    except _TranscriptScanTimeout:
+        return None
     return next(iter(found)) if len(found) == 1 else None
 
 
-def enrich_history(entry, session):
+def enrich_history_rows(entries, get_session):
+    """Share lookups and bounded transcript reads across the listed rows."""
+    sessions = cache(get_session)
+    indexes = cache(TranscriptIndex)
+    prompts = cache(first_user_prompt)
+    return [enrich_history(entry, sessions(entry.get("session_name")) or {}, indexes=indexes, read_prompt=prompts)
+            for entry in entries]
+
+
+def enrich_history(entry, session, *, indexes=None, read_prompt=None):
     entry = dict(entry)
     provider = entry.get("provider") or session.get("provider")
     home = session.get("authHome")
     if provider not in ("claude", "codex") or not home:
         return entry
+    index = indexes(provider, home) if indexes is not None else None
     identifier = entry.get("conversation_id")
     if not identifier:
         identifier = _identity_arg(entry.get("args")) if entry.get("action") != "run" else None
     if not identifier and provider == "codex" and entry.get("action") != "run":
-        identifier = _new_codex_id(home, entry)
-    path = conversation_transcript(provider, home, identifier) if identifier else None
+        identifier = _new_codex_id(home, entry, index)
+    path = None
+    if identifier:
+        path = index.conversation(identifier) if index is not None else conversation_transcript(provider, home, identifier)
     if path:
         entry.update(conversation_id=identifier, provider_transcript_path=path,
                      provider_transcript_match="conversation_id")
@@ -133,10 +156,13 @@ def enrich_history(entry, session):
     else:
         path = entry.get("provider_transcript_path")
         if not path and entry.get("action") != "run":
-            path, _ = resolve_transcript(provider, home, entry.get("started_at"), cwd=entry.get("cwd"))
+            if index is not None:
+                path = index.latest(entry.get("started_at"), entry.get("cwd"))
+            else:
+                path, _ = resolve_transcript(provider, home, entry.get("started_at"), cwd=entry.get("cwd"))
         if path and entry.get("action") != "run":
             entry.update(provider_transcript_path=path, provider_transcript_match="recency")
-    prompt = first_user_prompt(provider, path)
+    prompt = (read_prompt or first_user_prompt)(provider, path)
     if prompt:
         entry["first_user_prompt"] = prompt
     elif entry.get("first_user_prompt"):

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+from functools import cache, cached_property
 
 from .run_usage import claude_usage_dedup_key, normalize_usage
 from .shared_memory import claude_project_name
@@ -171,20 +172,164 @@ def _codex_rollout_for(auth_home, conversation_id):
     return None
 
 
+def _transcript_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+class _TranscriptScanTimeout(Exception):
+    pass
+
+
+def _walk_jsonl(root, deadline, skip_subagents=False):
+    for directory, subdirs, names in os.walk(root):
+        if time.monotonic() >= deadline:
+            raise _TranscriptScanTimeout
+        if skip_subagents:
+            subdirs[:] = [name for name in subdirs if name != "subagents"]
+        for name in names:
+            if time.monotonic() >= deadline:
+                raise _TranscriptScanTimeout
+            if name.endswith(".jsonl"):
+                yield os.path.join(directory, name)
+
+
+def _newest_transcript(paths, cutoff, mtime, matches, deadline=None):
+    count = 0
+    latest = None
+    for path in paths:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _TranscriptScanTimeout
+        modified = mtime(path)
+        if modified is None or (cutoff is not None and modified < cutoff) or not matches(path):
+            continue
+        count += 1
+        if count > MAX_TRANSCRIPT_CANDIDATES:
+            return None
+        candidate = (modified, path)
+        if latest is None or candidate > latest:
+            latest = candidate
+    return latest[1] if latest else None
+
+
+class TranscriptIndex:
+    """Transcript lookups over one provider home for a single history command."""
+
+    def __init__(self, provider, auth_home):
+        self.provider = provider
+        self.root = (os.path.join(auth_home, "sessions") if provider == "codex"
+                     else os.path.join(auth_home, ".claude", "projects"))
+        self._by_id = {}
+        self._paths = []
+        self._recent_paths = {None: []}
+        self._mtime = cache(_transcript_mtime)
+        self.codex_metadata = cache(_read_codex_metadata)
+        self.realpath = cache(os.path.realpath)
+
+    @cached_property
+    def _directories(self):
+        return os.walk(self.root)
+
+    def _scan(self, deadline=None):
+        for directory, _, names in self._directories:
+            relative = os.path.relpath(directory, self.root)
+            parts = [] if relative == "." else relative.split(os.sep)
+            project = parts[0] if parts and self.provider == "claude" else None
+            project_paths = self._recent_paths.setdefault(project, [])
+            for name in names:
+                if not name.endswith(".jsonl"):
+                    continue
+                path = os.path.join(directory, name)
+                self._paths.append(path)
+                if self.provider == "codex":
+                    match = _ROLLOUT_NAME.match(name)
+                    if match:
+                        self._by_id.setdefault(match[1].lower(), path)
+                else:
+                    self._by_id.setdefault(name, path)
+                # Identity searches include subagents. Scoped recency only prunes
+                # subagents below the root of that scope.
+                if "subagents" not in parts:
+                    self._recent_paths[None].append(path)
+                if project is not None and "subagents" not in parts[1:]:
+                    project_paths.append(path)
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+        return True
+
+    def conversation(self, identifier):
+        self._scan()
+        key = str(identifier).lower() if self.provider == "codex" else f"{identifier}.jsonl"
+        return self._by_id.get(key)
+
+    def codex_paths(self, deadline):
+        return self._paths if self._scan(deadline) else None
+
+    def _project_paths(self, project, deadline):
+        if project not in self._recent_paths:
+            # os.walk does not descend into directory symlinks, but the
+            # per-project walk can start at one.
+            root = os.path.join(self.root, project)
+            self._recent_paths[project] = []
+            if os.path.isdir(root):
+                self._recent_paths[project] = list(_walk_jsonl(root, deadline, skip_subagents=True))
+        return self._recent_paths[project]
+
+    def latest(self, started_at, cwd):
+        deadline = time.monotonic() + MAX_TRANSCRIPT_SCAN_SECONDS
+        if not self._scan(deadline):
+            return None
+        if cwd is not None:
+            cwd = self.realpath(cwd)
+        cutoff = _timestamp(started_at)
+        scoped_codex = cwd is not None and self.provider == "codex"
+
+        def matches(path):
+            return not scoped_codex or _codex_matches_project(self.codex_metadata(path), cwd, self.realpath)
+
+        try:
+            if cwd is not None and self.provider == "claude":
+                paths = self._project_paths(claude_project_name(cwd), deadline)
+            elif cwd is not None or self.provider == "claude":
+                paths = self._recent_paths[None]
+            else:
+                paths = self._paths
+            return _newest_transcript(paths, cutoff, self._mtime, matches, deadline)
+        except _TranscriptScanTimeout:
+            return None
+
+
 #: Which reader parses which provider's transcript. Claude is the default
 #: because its shape is what an unknown provider is most likely to resemble.
 _READERS = {}
 
 
-def _codex_matches_cwd(path, cwd):
-    """Fail closed when the bounded session metadata cannot identify a project."""
+def _read_codex_metadata(path):
     try:
         with open(path, encoding="utf-8") as handle:
             record = json.loads(handle.readline(64 * 1024))
-        recorded = record["payload"]["cwd"] if record["type"] == "session_meta" else None
-        return isinstance(recorded, str) and os.path.isabs(recorded) and os.path.realpath(recorded) == cwd
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        payload = record.get("payload")
+        if record.get("type") == "session_meta" and isinstance(payload, dict):
+            return (payload.get("cwd"), record.get("timestamp") or payload.get("timestamp"),
+                    payload.get("id") or payload.get("session_id"))
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
+
+
+def _codex_matches_project(metadata, cwd, realpath):
+    recorded = metadata[0] if metadata else None
+    try:
+        return isinstance(recorded, str) and os.path.isabs(recorded) and realpath(recorded) == cwd
+    except (OSError, ValueError):
         return False
+
+
+def _codex_matches_cwd(path, cwd):
+    """Fail closed when the bounded session metadata cannot identify a project."""
+    return _codex_matches_project(_read_codex_metadata(path), cwd, os.path.realpath)
 
 
 def _latest_transcript(provider, auth_home, started_at, cwd=None):
@@ -198,33 +343,15 @@ def _latest_transcript(provider, auth_home, started_at, cwd=None):
     if not os.path.isdir(root):
         return None
     cutoff = _timestamp(started_at)
-    candidates = []
     deadline = time.monotonic() + MAX_TRANSCRIPT_SCAN_SECONDS
-    for directory, subdirs, names in os.walk(root):
-        if time.monotonic() >= deadline:
-            # An inconclusive scan is absence, not "whichever candidate we had
-            # reached". Returning a partial answer here is what made a wrong
-            # attribution indistinguishable from a real measurement.
-            return None
-        if provider == "claude" or cwd is not None:
-            subdirs[:] = [name for name in subdirs if name != "subagents"]
-        for name in names:
-            if time.monotonic() >= deadline:
-                return None
-            if not name.endswith(".jsonl"):
-                continue
-            path = os.path.join(directory, name)
-            try:
-                modified = os.path.getmtime(path)
-            except OSError:
-                continue
-            if cutoff is None or modified >= cutoff:
-                if cwd is not None and provider == "codex" and not _codex_matches_cwd(path, cwd):
-                    continue
-                candidates.append((modified, path))
-                if len(candidates) > MAX_TRANSCRIPT_CANDIDATES:
-                    return None
-    return max(candidates, default=(None, None))[1]
+    scoped_codex = cwd is not None and provider == "codex"
+    paths = _walk_jsonl(root, deadline, skip_subagents=provider == "claude" or cwd is not None)
+    try:
+        return _newest_transcript(paths, cutoff, _transcript_mtime,
+                                  lambda path: not scoped_codex or _codex_matches_cwd(path, cwd))
+    except _TranscriptScanTimeout:
+        # A partial scan cannot establish which transcript is newest.
+        return None
 
 
 _READERS.update({"codex": lambda handle: _codex_usage(handle),
