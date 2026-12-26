@@ -35,7 +35,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/AlexAgo83/cdx-manager"
+Homepage = "https://cdx.stellarok.com"
 Repository = "https://github.com/AlexAgo83/cdx-manager.git"
 Issues = "https://github.com/AlexAgo83/cdx-manager/issues"
 Changelog = "https://github.com/AlexAgo83/cdx-manager/tree/main/changelogs"
