@@ -62,7 +62,7 @@
 | `cdx doctor [--severity OK|WARN|FAIL[,OK|WARN|FAIL...]] [--check-provider-flags] [--json]` | Inspect CLI dependencies, provider CLI versions/capability hints, CDX_HOME permissions, missing state, orphan profiles, and pending quarantines; optionally filter issue severities. `--check-provider-flags` additionally verifies that the CLI flags cdx maps for each permission are actually accepted by each provider's installed CLI |
 | `cdx repair [--dry-run] [--force] [--json]` | Plan or apply safe repairs for missing state files, quarantines, and orphan profiles |
 | `cdx view [--json] [--lan] [--lan-rw] [--focus <ref>] [--read] [--port <port>] [--host <host>] [--refresh-interval <s>] [--tls] [--tls-cert <path>] [--tls-key <path>] [--open] [--no-open]` | Open the Logics browser/focus viewer by delegating to `logics-manager view`; all viewer flags are forwarded; JSON mode reports diagnostics without launching it |
-| `cdx update [--check] [--yes] [--json] [--version TAG]` | Update cdx-manager using the installer that matches how it was installed |
+| `cdx update [--check] [--yes] [--json] [--version TAG]` | Update CDX using the installer that matches how it was installed |
 | `cdx update all [--yes] [--json]` | Check installed providers, RTK, and Ponytail across Codex profiles; show the plan and ask once before applying supported native/Homebrew updates and missing RTK/Ponytail setup |
 | `cdx ready [--refresh] [--json]` | Schedule an OS notification for the next cooling-down assistant that becomes ready, then return immediately |
 | `cdx mcp serve [--project-root DIR]` | Run cdx as a stdio MCP server with read and run tools only; see [MCP server](#mcp-server) |
@@ -182,7 +182,7 @@ The companion is a native binary distributed as a release asset, not part of the
 
 ## JSON Output
 
-`cdx-manager` can be consumed by other apps through its CLI JSON contract.
+CDX can be consumed by other apps through its CLI JSON contract.
 
 Commands with machine-readable output:
 
@@ -254,7 +254,7 @@ Most commands use a shared stderr JSON envelope for errors whenever `--json` is 
 
 `status --json` and similar commands also use the same envelope and place non-fatal issues in `warnings` instead of mixing plain-text diagnostics into `stderr`. `cdx run --json` is the exception: it always writes one final JSON payload to stdout, including cdx-side and provider-start errors, so supervisors can parse a single result stream while provider stdout and stderr are captured to files.
 
-This makes `cdx-manager` usable from editor plugins, scripts, and desktop apps without scraping human-readable terminal output.
+This makes CDX usable from editor plugins, scripts, and desktop apps without scraping human-readable terminal output.
 
 ### Headless Runs
 
@@ -271,7 +271,7 @@ cdx run codex-work \
   --json
 ```
 
-Use provider-based auto-selection when the caller wants cdx-manager to pick the account:
+Use provider-based auto-selection when the caller wants CDX to pick the account:
 
 ```bash
 cdx run \

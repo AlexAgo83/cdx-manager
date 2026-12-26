@@ -241,7 +241,7 @@ def verify_updated_command(target_version, runner=None, env=None):
     if not executable:
         return {
             "code": "update_version_check_failed",
-            "message": "Updated cdx-manager, but no cdx executable was found on PATH.",
+            "message": "Updated CDX, but no cdx executable was found on PATH.",
             "target_version": target,
             "resolved_version": None,
             "path": None,
@@ -259,7 +259,7 @@ def verify_updated_command(target_version, runner=None, env=None):
     except OSError as error:
         return {
             "code": "update_version_check_failed",
-            "message": f"Updated cdx-manager, but failed to verify {executable}: {error}",
+            "message": f"Updated CDX, but failed to verify {executable}: {error}",
             "target_version": target,
             "resolved_version": None,
             "path": executable,
@@ -273,7 +273,7 @@ def verify_updated_command(target_version, runner=None, env=None):
         suffix = f": {message}" if message else "."
         return {
             "code": "update_version_check_failed",
-            "message": f"Updated cdx-manager, but failed to verify {executable}{suffix}",
+            "message": f"Updated CDX, but failed to verify {executable}{suffix}",
             "target_version": target,
             "resolved_version": version,
             "path": executable,
@@ -282,7 +282,7 @@ def verify_updated_command(target_version, runner=None, env=None):
         return {
             "code": "update_version_mismatch",
             "message": (
-                f"Updated cdx-manager to {target}, but PATH resolves {executable} "
+                f"Updated CDX to {target}, but PATH resolves {executable} "
                 f"which reports {version}."
             ),
             "target_version": target,

@@ -1,12 +1,12 @@
-<img src="docs/assets/icon.png" alt="CDX Manager icon" width="64" align="left" />
+<img src="docs/assets/icon.png" alt="CDX icon" width="64" align="left" />
 
-# CDX Manager
+# CDX
 
 <br clear="left"/>
 
 [![Website](https://img.shields.io/badge/website-cdx.stellarok.com-c8786a)](https://cdx.stellarok.com) [![License](https://img.shields.io/badge/license-MIT-4C8BF5)](LICENSE) ![Version](https://img.shields.io/badge/version-v0.31.7-4C8BF5) ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-**When one AI coding account runs out, keep working on the next.** CDX Manager runs all your Codex and Claude accounts from one terminal: it shows the quota left on each, picks the best one, and moves your conversation over.
+**When one AI coding account runs out, keep working on the next.** CDX runs all your Codex and Claude accounts from one terminal: it shows the quota left on each, picks the best one, and moves your conversation over.
 
 ![cdx status showing quota, blocks and reset times for six accounts](docs/assets/status.png)
 
@@ -66,4 +66,4 @@ CDX checks authentication before interactive launches. Handoff keeps the source 
 - [Technical overview](docs/technical-overview.md) — isolation, status sources, project and data layout.
 - [Tray companion](docs/tray-local-testing.md): where the tray lives and how CDX pairs with it.
 
-Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). CDX Manager is [MIT licensed](LICENSE).
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). CDX is [MIT licensed](LICENSE).

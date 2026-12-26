@@ -89,19 +89,19 @@ def _format_fetch_error(error):
     if isinstance(error, urllib.error.HTTPError):
         if error.code == 403:
             return (
-                "GitHub API rate limit reached while checking the latest cdx-manager release. "
+                "GitHub API rate limit reached while checking the latest CDX release. "
                 "Try again later, set GH_TOKEN or GITHUB_TOKEN, or run cdx update --version <version>."
             )
         if error.code == 404:
-            return "Unable to find the latest cdx-manager release on GitHub."
-        return f"GitHub returned HTTP {error.code} while checking the latest cdx-manager release."
+            return "Unable to find the latest CDX release on GitHub."
+        return f"GitHub returned HTTP {error.code} while checking the latest CDX release."
     if isinstance(error, urllib.error.URLError):
         reason = getattr(error, "reason", None)
         suffix = f" ({reason})" if reason else ""
-        return f"Unable to reach GitHub while checking the latest cdx-manager release{suffix}."
+        return f"Unable to reach GitHub while checking the latest CDX release{suffix}."
     if isinstance(error, TimeoutError):
-        return "Timed out while checking the latest cdx-manager release."
-    return "Unable to check for the latest cdx-manager release."
+        return "Timed out while checking the latest CDX release."
+    return "Unable to check for the latest CDX release."
 
 
 def fetch_latest_release(env=None):

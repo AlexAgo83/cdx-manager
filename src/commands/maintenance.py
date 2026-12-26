@@ -735,11 +735,11 @@ def handle_update(rest, ctx):
         except LatestReleaseCheckError as error:
             raise CdxError(str(error)) from error
         if not latest:
-            raise CdxError("Unable to check for the latest cdx-manager release. Check your network and try again.")
+            raise CdxError("Unable to check for the latest CDX release. Check your network and try again.")
         target_version = str(latest.get("latest_version") or "").strip()
         release_url = latest.get("url")
         if not target_version:
-            raise CdxError("Unable to determine the latest cdx-manager release.")
+            raise CdxError("Unable to determine the latest CDX release.")
         update_available = is_newer_version(current_version, target_version)
         if parsed["check"] or not update_available:
             message = (
@@ -770,7 +770,7 @@ def handle_update(rest, ctx):
     if not parsed["yes"]:
         if not ctx["stdin_is_tty"]:
             raise CdxError("Update requires an interactive terminal or --yes in non-interactive mode.")
-        answer = input(f"Update cdx-manager to {target_version}? [y/N] ")
+        answer = input(f"Update CDX to {target_version}? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             message = "Cancelled."
             if json_flag:
@@ -806,7 +806,7 @@ def handle_update(rest, ctx):
     for tray_warning in _align_tray_companion(ctx, target_version):
         warnings.append(tray_warning)
 
-    message = f"Updated cdx-manager to {target_version}"
+    message = f"Updated CDX to {target_version}"
     if json_flag:
         _write_json(ctx, _json_success(
             "update",
