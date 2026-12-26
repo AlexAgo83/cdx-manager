@@ -36,6 +36,12 @@ The reason `cdx` exists: knowing, across every account you own, which one you ca
 - **Escape hatch for unmapped flags.** `cdx set <name> --extra-args "--add-dir ../shared"` passes provider arguments cdx does not model straight through, so a flag your provider shipped last week never forces you to abandon cdx. These arguments are explicitly unvalidated: cdx does not parse or verify them, `cdx schema --json` lists them under `unvalidated` rather than describing them, and `cdx doctor --check-provider-flags` ignores them. They are split into literal argv entries and never passed through a shell.
 - **Validated contract.** `cdx schema --json` publishes the enums, mutually-exclusive argument groups, and error codes programmatic callers should validate against.
 
+## Rescue
+
+`cdx rescue` hands the newest conversation stopped by a usage limit to the best ready account of the same provider, in the folder it last ran in. It covers conversations launched in the last 24 hours and asks before the handoff. Accounts set to `ask-first` are offered only when no other is ready; accounts set to `never` are left out. `cdx rescue --dry-run` shows the plan only. Use `cdx handoff` to choose both accounts yourself or to change provider.
+
+![cdx rescue moving a stopped conversation from one account to another](assets/rescue.png)
+
 ## Context handoff
 
 - **Transcript-first handoff.** Switch accounts or providers using the source conversation's recorded native identity and verified workspace. CDX never chooses a conversation by file modification time. Missing, stale or mismatched identity requires an explicit choice; JSON/non-interactive callers receive candidate diagnostics instead of a launch.

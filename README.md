@@ -6,11 +6,15 @@
 
 [![License](https://img.shields.io/badge/license-MIT-4C8BF5)](LICENSE) ![Version](https://img.shields.io/badge/version-v0.31.7-4C8BF5) ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-**The right AI coding account, when you need it.** CDX Manager keeps your Codex and Claude accounts in separate profiles, shows which ones have quota, and helps you pick the next usable session from your terminal.
+**When one AI coding account runs out, keep working on the next.** CDX Manager runs all your Codex and Claude accounts from one terminal: it shows the quota left on each, picks the best one, and moves your conversation over.
 
-When one account hits a limit mid-task, you should not have to guess which login still works or rebuild your context from memory. CDX shows the available accounts and can prepare a transcript-backed handoff to another session.
+![cdx status showing quota, blocks and reset times for six accounts](docs/assets/status.png)
 
-![cdx status showing quota and availability across accounts](docs/assets/status.png)
+Your account hits its limit in the middle of a task? `cdx rescue` finds the stopped conversation and the best account from the same provider, and asks before it moves anything. The new session reads the old conversation, checks the project, then continues.
+
+![cdx rescue moving a stopped conversation from one account to another](docs/assets/rescue.png)
+
+See it step by step on [cdx.stellarok.com](https://cdx.stellarok.com).
 
 ## Get started in a minute
 
@@ -35,6 +39,7 @@ cdx work
 | --- | --- | --- |
 | See quota and choose an account | `cdx status`, `cdx next` | [Quota-aware routing](docs/features.md#quota-aware-routing) |
 | Keep logins and settings separate | `cdx add`, `cdx <name>`, `cdx set` | [Isolated sessions](docs/features.md#isolated-multi-account-sessions) |
+| Move a conversation stopped by a limit | `cdx rescue` | [Rescue](docs/features.md#rescue) |
 | Continue work in another session | `cdx handoff source target` | [Context handoff](docs/features.md#context-handoff) |
 | Start a fresh conversation with a handoff | `cdx restart <name>` | [Restart with a handoff](docs/cli.md#restart-with-a-handoff) |
 | Hand off long Claude sessions automatically | `cdx config <name> handoff on` | [Automatic Claude handoff](docs/cli.md#automatic-claude-handoff) |

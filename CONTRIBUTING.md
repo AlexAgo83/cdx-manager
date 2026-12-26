@@ -24,6 +24,10 @@ index and the closing licence line). A new feature adds at most one row to the "
 table, linking to its section in `docs/`; its detail goes in the matching page of `docs/`, never in
 the README. `test/test_readme_structure_py.py` enforces the shape.
 
+The terminal images in `docs/assets` show invented accounts and real cdx output. After a change to a
+table they show, run `python3 scripts/seed_demo_home.py /tmp/cdx-demo --html shots.html` and capture
+each `<pre>` again at 2x.
+
 ## Workflow
 
 1. Create a branch from `main`.
